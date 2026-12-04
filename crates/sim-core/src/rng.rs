@@ -45,11 +45,11 @@ impl Rng {
     }
 
     /// Uniformly distributed unit vector.
-    pub fn unit_vector(&mut self) -> [f64; 3] {
+    pub fn unit_vector(&mut self) -> glam::DVec3 {
         let z = self.range(-1.0, 1.0);
         let phi = self.range(0.0, std::f64::consts::TAU);
         let s = (1.0 - z * z).sqrt();
-        [s * phi.cos(), s * phi.sin(), z]
+        glam::DVec3::new(s * phi.cos(), s * phi.sin(), z)
     }
 }
 

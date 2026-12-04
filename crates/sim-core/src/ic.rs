@@ -35,7 +35,7 @@ pub fn plummer_sphere(n: usize, seed: u64) -> Particles {
             }
         };
         let dir = rng.unit_vector();
-        p.pos.push(dir.map(|c| c * r));
+        p.pos.push(r * dir);
 
         // Speed: v = q · v_esc, with q drawn from g(q) = q²(1 - q²)^(7/2).
         let v_esc = (2.0_f64).sqrt() * (1.0 + r * r / (a * a)).powf(-0.25) / a.sqrt();
@@ -47,7 +47,7 @@ pub fn plummer_sphere(n: usize, seed: u64) -> Particles {
             }
         };
         let vdir = rng.unit_vector();
-        p.vel.push(vdir.map(|c| c * q * v_esc));
+        p.vel.push((q * v_esc) * vdir);
     }
 
     p.to_com_frame();
@@ -72,9 +72,7 @@ mod tests {
         assert_eq!(p.len(), 4096);
         assert!((p.total_mass() - 1.0).abs() < 1e-12);
         let (x, v) = p.center_of_mass();
-        for k in 0..3 {
-            assert!(x[k].abs() < 1e-12 && v[k].abs() < 1e-12);
-        }
+        assert!(x.length() < 1e-12 && v.length() < 1e-12);
     }
 
     #[test]
@@ -83,7 +81,7 @@ mod tests {
         // give a few percent of scatter.
         let p = plummer_sphere(4096, 11);
         let k = p.kinetic_energy();
-        let w = p.potential_energy(1.0);
+        let w = crate::System::new(p.clone()).potential_energy();
         let q = 2.0 * k / w.abs();
         assert!((q - 1.0).abs() < 0.08, "virial ratio 2K/|W| = {q}");
         // Total energy should be near the Hénon-units value of -1/4.

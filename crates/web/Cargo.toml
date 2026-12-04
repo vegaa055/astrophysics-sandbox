@@ -14,6 +14,7 @@ console_error_panic_hook = "0.1.7"
 console_log = "1.1.0"
 log.workspace = true
 render.workspace = true
+scene.workspace = true
 sim-core.workspace = true
 # Pinned: must match the wasm-bindgen CLI version used by web/scripts/build-wasm.mjs.
 wasm-bindgen = "=0.2.130"

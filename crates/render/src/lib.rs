@@ -7,5 +7,5 @@ mod timer;
 
 pub use camera::OrbitCamera;
 pub use gpu::Gpu;
-pub use renderer::{PointVertex, Renderer};
+pub use renderer::{PointVertex, Renderer, auto_brightness};
 pub use wgpu;

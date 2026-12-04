@@ -10,5 +10,6 @@ env_logger = "0.11.12"
 log.workspace = true
 pollster = "1.0.3"
 render.workspace = true
+scene.workspace = true
 sim-core.workspace = true
 winit = "0.30"

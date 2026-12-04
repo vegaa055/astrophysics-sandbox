@@ -950,6 +950,7 @@ dependencies = [
  "log",
  "pollster",
  "render",
+ "scene",
  "sim-core",
  "winit",
 ]
@@ -1648,6 +1649,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "scene"
+version = "0.1.0"
+dependencies = [
+ "render",
+ "sim-core",
+]
+
+[[package]]
 name = "scoped-tls"
 version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1717,6 +1726,9 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 [[package]]
 name = "sim-core"
 version = "0.1.0"
+dependencies = [
+ "glam",
+]
 
 [[package]]
 name = "simd_cesu8"
@@ -2179,6 +2191,7 @@ dependencies = [
  "console_log",
  "log",
  "render",
+ "scene",
  "sim-core",
  "wasm-bindgen",
  "wasm-bindgen-futures",

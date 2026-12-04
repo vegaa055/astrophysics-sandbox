@@ -1,0 +1,11 @@
+[package]
+name = "scene"
+description = "Glue between sim-core and render: what is simulated, and how it is drawn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sim-core.workspace = true
+render.workspace = true

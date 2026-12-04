@@ -76,6 +76,8 @@ The physics core is written in **Rust → WebAssembly**, and the GPU work uses *
 
 **Done when:** the multi-star presets run in the browser through wasm in real time, with a live energy-error plot.
 
+> **Status (2026-12-04): done.** Five integrators (leapfrog KDK, velocity Verlet, RK4, Yoshida 4, Hermite 4) and five presets run in real time in the browser and natively, with orbit trails and a live |ΔE/E₀| plot. All four validation items pass, plus convergence-order and conservation tests. Notes: Hermite uses P(EC)² by default; it was 20–100× more accurate than single-correction Hermite at the same η. Pythagorean runs reach |ΔE/E₀| ≈ 2×10⁻⁶ at η = 0.005 without regularization, so KS/chain regularization stays a stretch goal. A shared `scene` crate (not in the original layout) now drives both front ends.
+
 ---
 
 ## Phase 2 — GPU N-body, direct summation (`sim-gpu`)
