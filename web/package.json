@@ -1,0 +1,19 @@
+{
+  "name": "astrophysics-sandbox-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "wasm": "node scripts/build-wasm.mjs",
+    "wasm:release": "node scripts/build-wasm.mjs --release",
+    "dev": "npm run wasm && vite",
+    "build": "npm run wasm:release && tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "check": "tsc --noEmit"
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.74",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.1"
+  }
+}

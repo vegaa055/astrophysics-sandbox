@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Astrophysics Sandbox</title>
+    <link rel="stylesheet" href="/src/style.css" />
+  </head>
+  <body>
+    <canvas id="view" aria-label="Particle view"></canvas>
+
+    <div id="hud" hidden>
+      <div class="title">Astrophysics Sandbox <span class="phase">phase 0</span></div>
+      <dl>
+        <dt>adapter</dt><dd id="hud-adapter">–</dd>
+        <dt>particles</dt>
+        <dd>
+          <select id="hud-count" aria-label="Particle count">
+            <option value="1000">1k</option>
+            <option value="10000" selected>10k</option>
+            <option value="100000">100k</option>
+            <option value="1000000">1M</option>
+          </select>
+        </dd>
+        <dt>fps</dt><dd id="hud-fps">–</dd>
+        <dt>frame (cpu)</dt><dd id="hud-cpu">–</dd>
+        <dt>pass (gpu)</dt><dd id="hud-gpu">–</dd>
+      </dl>
+      <div class="hint">drag to orbit · scroll to zoom</div>
+    </div>
+
+    <div id="message" role="status">Starting WebGPU…</div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

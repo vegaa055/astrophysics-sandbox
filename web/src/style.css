@@ -1,0 +1,100 @@
+:root {
+  color-scheme: dark;
+  font-family: ui-monospace, "Cascadia Mono", "SF Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+  color: #c9d1e0;
+  background: #000;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+}
+
+#view {
+  display: block;
+  width: 100vw;
+  height: 100vh;
+  touch-action: none;
+  cursor: grab;
+}
+
+#view:active {
+  cursor: grabbing;
+}
+
+#hud {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  padding: 10px 12px;
+  min-width: 220px;
+  background: rgb(10 12 20 / 0.72);
+  border: 1px solid rgb(255 255 255 / 0.08);
+  border-radius: 6px;
+  backdrop-filter: blur(6px);
+}
+
+#hud .title {
+  font-weight: 600;
+  margin-bottom: 6px;
+  color: #e8edf7;
+}
+
+#hud .phase {
+  font-weight: 400;
+  color: #7d8799;
+}
+
+#hud dl {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 2px 12px;
+  margin: 0;
+}
+
+#hud dt {
+  color: #7d8799;
+}
+
+#hud dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+#hud select {
+  font: inherit;
+  color: inherit;
+  background: #151925;
+  border: 1px solid #2a3142;
+  border-radius: 3px;
+}
+
+#hud .hint {
+  margin-top: 8px;
+  color: #5c6577;
+}
+
+#message {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 2rem;
+  text-align: center;
+  line-height: 1.6;
+  font-size: 14px;
+  pointer-events: none;
+}
+
+#message[hidden] {
+  display: none;
+}
+
+#message.error {
+  pointer-events: auto;
+  color: #f0c0b0;
+}

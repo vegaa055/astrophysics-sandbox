@@ -1,0 +1,220 @@
+# Astrophysics Sandbox — Roadmap
+
+A browser physics sandbox for gravitational N-body dynamics (multi-star systems,
+galaxy mergers) and relativistic light bending around a Kerr black hole.
+The physics core is written in **Rust → WebAssembly**, and the GPU work uses **WebGPU**.
+
+---
+
+## Guiding architecture
+
+```
+┌──────────────────────────── Browser ────────────────────────────┐
+│  TypeScript shell (Vite)                                        │
+│   • UI panels, scenario picker, URL state, recording            │
+│   • thin bindings → wasm                                        │
+│                                                                 │
+│  Rust crate graph (compiled to wasm32)                          │
+│   sim-core   pure physics, f64, no GPU deps (native-testable)   │
+│   sim-gpu    wgpu compute pipelines + WGSL kernels              │
+│   render     wgpu render pipelines (points, HDR, bloom, BH)     │
+│   web        wasm-bindgen glue, canvas/surface, input           │
+└─────────────────────────────────────────────────────────────────┘
+```
+
+**Key design decisions (defaults; see "Open decisions" below)**
+
+| Decision | Default | Why |
+|---|---|---|
+| Language | **Rust** (not C++) | `wgpu` gives one WebGPU API for native and web; `wasm-bindgen`/`wasm-pack` tooling is mature; `cargo test` runs physics natively. C++ would need Emscripten + Dawn/emdawnwebgpu, which is workable but adds friction. |
+| GPU API | `wgpu` (WebGPU backend on web, Vulkan/DX12 native) | The same code runs as a native desktop binary, so benchmarks and debugging (RenderDoc, PIX) work outside the browser. |
+| Shaders | WGSL | Native to WebGPU. |
+| UI | TypeScript + Vite + a small panel library (Tweakpane or lil-gui) | Faster iteration than building UI in Rust; keeps the wasm module small. |
+| Precision split | **f64 on CPU (wasm)** for few-body systems; **f32 on GPU** for large N and ray tracing | WGSL has **no f64**. Chaotic few-body orbits need f64; galaxies of 10⁵–10⁶ particles are statistical and tolerate f32 with softening. |
+| Units | N-body units (G = M = R = 1) internally; display converters for AU / M☉ / yr and kpc / 10¹⁰ M☉ / Myr; geometrized units (G = c = M = 1) for Kerr | Avoids precision loss and keeps the kernels unit-free. |
+
+---
+
+## Phase 0 — Foundations & toolchain
+
+**Goal:** an empty app that boots WebGPU from Rust/wasm and draws something.
+
+- Install the toolchain: `rustup`, the `wasm32-unknown-unknown` target, `wasm-pack` (or `trunk`), and Node (already installed: v24).
+- Set up a Cargo workspace (`sim-core`, `sim-gpu`, `render`, `web`) and a Vite front end that loads the wasm package.
+- Detect WebGPU and show a clear fallback message where it is unavailable (Safari without the flag, older Firefox).
+- Draw a full-screen pass, then instanced point sprites from a storage buffer.
+- Add a frame-time HUD and GPU timestamp queries where the `timestamp-query` feature exists.
+- Add a native desktop target (`winit` + `wgpu`) that shares the same `render` crate.
+- Set up git, formatting/lint (`rustfmt`, `clippy`, `eslint`), and CI that runs `cargo test` plus a wasm build.
+
+**Done when:** `npm run dev` shows 10k static points rendered by Rust/wgpu in Chrome or Edge, and `cargo run -p native` shows the same window on the desktop.
+
+> **Status (2026-12-04): done.** 10k–1M points render in the browser (WebGPU) and natively (Vulkan and DX12). Measured on an RTX 2080 Ti with Vulkan: 1M sprites in ~3 ms of GPU time. Deviations from the plan: `sim-gpu` is deferred to Phase 2, where it gets its first kernel; TypeScript is checked with `tsc --noEmit` rather than eslint for now.
+
+---
+
+## Phase 1 — CPU reference physics core (`sim-core`, f64)
+
+**Goal:** correct, testable gravity before making it fast.
+
+- Data layout: structure-of-arrays (positions, velocities, masses, accelerations).
+- Force: direct summation with Plummer softening ε.
+- Integrators, behind a trait so they can be swapped:
+  - Leapfrog KDK (symplectic; the default)
+  - Velocity Verlet
+  - RK4 (to show energy drift in non-symplectic methods)
+  - 4th-order Hermite with an adaptive timestep (the few-body workhorse)
+  - *Stretch:* Yoshida 4th-order symplectic; IAS15-style adaptive
+- Diagnostics: total energy, linear and angular momentum, center-of-mass drift, relative energy error |ΔE/E₀|.
+- Close encounters: adaptive Δt from the Aarseth criterion; regularization (KS / chain) is a stretch goal.
+
+**Validation (unit tests):**
+- A two-body Kepler orbit matches the analytic period and eccentricity to within tolerance.
+- The figure-eight three-body orbit (Chenciner–Montgomery) stays periodic over many periods.
+- The Pythagorean three-body problem (3:4:5) reproduces the known ejection outcome.
+- Leapfrog keeps energy error bounded over 10⁶ steps; RK4 drifts secularly (the expected contrast).
+
+**Done when:** the multi-star presets run in the browser through wasm in real time, with a live energy-error plot.
+
+---
+
+## Phase 2 — GPU N-body, direct summation (`sim-gpu`)
+
+**Goal:** 10⁴–10⁵ particles at interactive frame rates, entirely on the GPU.
+
+- WGSL compute kernel for tiled O(N²) direct summation, using workgroup shared memory (the classic GPU Gems 3 ch. 31 pattern).
+- Leapfrog on the GPU with ping-pong storage buffers and **no CPU readback per frame**.
+- The render pass reads particle positions straight from the storage buffer.
+- Rendering: additive-blended point sprites, HDR target, bloom, ACES or AgX tone mapping, colour by mass, velocity, or population (stars, dark matter).
+- Camera: orbit, pan, zoom; follow the center of mass or a selected body.
+- On-GPU diagnostics: a parallel reduction for kinetic and potential energy, read back asynchronously every N frames.
+- Cross-check: GPU f32 accelerations match `sim-core` f64 accelerations to the expected relative error.
+
+**Done when:** a 32k-particle Plummer sphere runs at ≥60 fps on a mid-range discrete GPU and stays in virial equilibrium (2K/|W| ≈ 1).
+
+---
+
+## Phase 3 — Scenarios & initial conditions
+
+**Goal:** physically meaningful starting states and a library of presets.
+
+**Multi-star systems (CPU f64 path)**
+- Binary and hierarchical triples, the Kozai–Lidov oscillation demo, figure-eight, Pythagorean problem, circumbinary planets, a random small-N cluster with ejections.
+
+**Galaxies (GPU path)**
+- Plummer sphere and Hernquist bulge, sampled from their distribution functions.
+- An exponential disk with a velocity field set by Jeans equations / epicyclic approximation and a chosen Toomre Q.
+- Live dark-matter halo (NFW or Hernquist).
+- A stepping stone: Toomre & Toomre (1972)-style *restricted* mergers (massless test-particle disks around two point masses). These are cheap, visually striking, and good for validating the merger set-up.
+- Merger set-up UI: mass ratio, pericenter distance, orbital eccentricity, the spin orientation of each disk (prograde/retrograde), and initial separation.
+
+**Infrastructure**
+- Scenario format in JSON (parameters plus a seed, not raw particles), save/load, and shareable URLs.
+- Deterministic seeded RNG so the same URL gives the same initial conditions.
+
+**Done when:** a two-disk merger produces tidal tails and bridges qualitatively matching the classic Toomre results, and each preset loads in one click.
+
+---
+
+## Phase 4 — Scaling to 10⁶ particles
+
+**Goal:** large-N galaxy mergers in the browser.
+
+- Option A (preferred): **GPU Barnes–Hut on a linear BVH/octree**. Morton codes, then a GPU radix sort, then a Karras (2012) parallel tree build, then bottom-up computation of center of mass and multipole moments, then a stack-based tree walk with an opening angle θ.
+- Option B (fallback): build the octree on the CPU in wasm with threads (`wasm-bindgen-rayon`; needs SharedArrayBuffer, so COOP/COEP headers), upload it, and walk it on the GPU.
+- *Stretch:* particle-mesh (PM) via FFT for the halo plus direct/tree forces for the disk (TreePM-lite).
+- Block (hierarchical) timesteps for dense cores.
+- Benchmark harness: the same scenario at N = 10⁴…10⁶, measuring force error against direct summation as a function of θ.
+
+**Done when:** 10⁶ particles run at ≥20 fps on a discrete GPU with median force error below 0.5% at θ ≈ 0.5.
+
+---
+
+## Phase 5 — Kerr black hole lensing (relativistic ray tracer)
+
+**Goal:** a physically correct image of a spinning black hole with an accretion disk.
+
+**Physics**
+- Null geodesics in the Kerr metric, using **Kerr–Schild Cartesian coordinates** (no coordinate singularity at the horizon; simpler camera set-up) or Boyer–Lindquist with a Hamiltonian formulation.
+- Use the constants of motion (E, L_z, Carter constant Q) to check accuracy and renormalize rays.
+- Integrate per pixel in a WGSL compute shader with adaptive RK4/RKF45 (step size ∝ distance from the horizon). Rays terminate at the horizon, at the disk plane, or at escape radius.
+- Camera: an observer at finite radius in a local orthonormal frame (ZAMO or static tetrad), giving correct aberration.
+
+**Visuals**
+- A background sky (procedural starfield or an equirectangular skymap) lensed through the geodesics.
+- A thin Novikov–Thorne disk: inner edge at the spin-dependent ISCO, temperature profile T(r), blackbody colour.
+- Redshift factor g = ν_obs/ν_emit combining Doppler beaming and gravitational redshift; observed intensity ∝ g⁴ (bolometric).
+- Photon ring(s) and shadow, with controls for spin a ∈ [0, 0.998] (Thorne limit), inclination, and observer distance.
+- Performance: progressive refinement (low-res while the camera moves, accumulate when still), plus optional precomputed deflection lookup tables for real-time orbiting.
+
+**Validation**
+- Schwarzschild limit: shadow radius b = √27 M.
+- Kerr shadow outline matches the analytic Bardeen (1973) critical curve for several values of a and inclination.
+- ISCO radius matches Bardeen–Press–Teukolsky for prograde and retrograde orbits.
+- A CPU f64 reference tracer in `sim-core` agrees with the GPU f32 tracer pixel by pixel within tolerance.
+
+**Done when:** an interactive Kerr viewer shows the correct D-shaped shadow at a ≈ 0.9 and high inclination, with an asymmetric disk brightness from beaming, and passes the validation suite.
+
+---
+
+## Phase 6 — Bridging dynamics & relativity
+
+**Goal:** combine the two halves of the sandbox.
+
+- **Black holes in the N-body sim:** massive particles with optional post-Newtonian (1PN, then 2.5PN radiation reaction) corrections, or a pseudo-Newtonian (Paczyński–Wiita) potential near the hole.
+- Presets:
+  - S-stars orbiting Sgr A*, showing pericenter precession (Schwarzschild precession of S2).
+  - A supermassive black hole binary in a galaxy merger, sinking by dynamical friction.
+  - Tidal disruption of a star cluster or a "star" modeled as a particle blob.
+- **Lensing overlay:** render the N-body scene to an environment cube, then ray-trace it through the Kerr/Schwarzschild metric, so a merger can be viewed *through* a black hole. (Thin-lens approximation for distant views; full geodesics up close.)
+
+**Done when:** S2's simulated precession per orbit matches the 1PN prediction (~12′), and the lensing overlay runs interactively.
+
+---
+
+## Phase 7 — Polish, education & deployment
+
+- UI/UX: scenario gallery with thumbnails, an "explain" panel for each preset (what physics you're seeing), keyboard shortcuts, mobile-friendly controls.
+- Live plots: energy error, Lagrangian radii, orbital elements, shadow-radius readout.
+- Capture: screenshots and video export through WebCodecs (deterministic offline render at a fixed Δt).
+- Performance pass: quality presets, auto-scaling N and ray-trace resolution to hold the frame budget.
+- Accessibility: colour-blind-safe colour maps, reduced-motion mode.
+- Deployment: static hosting. If wasm threads are used, the host must send COOP/COEP headers (Cloudflare Pages or Netlify; GitHub Pages needs the `coi-serviceworker` workaround).
+- Documentation: a README, architecture notes, and a physics notes page with references.
+
+---
+
+## Cross-cutting concerns
+
+- **Testing:** physics invariants run as `cargo test` natively; GPU-vs-CPU agreement tests run in the native wgpu build; a few headless browser smoke tests (Playwright) check WebGPU start-up.
+- **Determinism:** seeded initial conditions; a fixed-Δt mode for reproducible recordings.
+- **Performance budget:** ~16 ms per frame, split between simulation steps and rendering; adjust substeps per frame to fit.
+- **Browser support:** Chrome and Edge (WebGPU stable), Firefox (WebGPU shipping on Windows), Safari 26+. Optional features (`timestamp-query`, `shader-f16`) are detected at runtime.
+
+## Risks
+
+| Risk | Mitigation |
+|---|---|
+| No f64 in WGSL limits GPU accuracy | Use the CPU f64 path for few-body; for galaxies, use positions relative to the center of mass, or double-float emulation for positions if needed. |
+| A GPU tree build (Phase 4) is the hardest engineering item | Phase 2's direct summation already yields a usable product; Option B (CPU tree) is the fallback. |
+| Ray tracing cost for Kerr at full resolution | Progressive refinement, half-resolution plus upscale, lookup tables. |
+| wasm threads need cross-origin isolation | Keep threads optional; the single-threaded build always works. |
+| Browser and driver variance in WebGPU limits | Query `adapter.limits` and size workgroups and buffers adaptively. |
+
+## Open decisions
+
+1. **Rust vs C++:** this plan assumes Rust. Switching to C++ (Emscripten plus WebGPU via emdawnwebgpu) changes Phase 0 tooling but not the phase structure.
+2. **Audience:** education/outreach (more "explain" UI, presets) vs research-grade (more integrators, data export). This affects the depth of Phases 1, 3, and 7.
+3. **Order of Phase 5:** the Kerr ray tracer is independent of Phases 2–4 and could be built right after Phase 1, or in parallel, if the black hole visuals are the priority.
+4. **Target hardware:** integrated laptop GPUs vs discrete GPUs set the particle-count targets above.
+
+## Key references
+
+- Aarseth, *Gravitational N-Body Simulations* (2003): integrators, timesteps, regularization
+- Nyland, Harris & Prins, "Fast N-Body Simulation with CUDA", *GPU Gems 3* ch. 31
+- Barnes & Hut (1986), *Nature* 324, 446; Karras (2012), "Maximizing Parallelism in the Construction of BVHs, Octrees, and k-d Trees"
+- Toomre & Toomre (1972), *ApJ* 178, 623
+- Bardeen, Press & Teukolsky (1972), *ApJ* 178, 347; Bardeen (1973), in *Black Holes* (Les Houches)
+- Novikov & Thorne (1973); Luminet (1979), *A&A* 75, 228
+- James et al. (2015), "Gravitational lensing by spinning black holes in astrophysics, and in the movie *Interstellar*", *CQG* 32, 065001
+- Chan, Psaltis & Özel (2013), GRay: GPU ray tracing in Kerr spacetime

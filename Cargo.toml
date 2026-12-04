@@ -1,0 +1,29 @@
+[workspace]
+resolver = "3"
+members = ["crates/sim-core", "crates/render", "crates/web", "crates/native"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+rust-version = "1.88"
+
+[workspace.dependencies]
+sim-core = { path = "crates/sim-core" }
+render = { path = "crates/render" }
+wgpu = "30.0.2"
+glam = { version = "0.34", features = ["bytemuck"] }
+bytemuck = { version = "1.25", features = ["derive"] }
+log = "0.4"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+
+[profile.release.package.web]
+opt-level = "s"
+
+# Optimize dependencies (wgpu, naga, …) even in dev builds; our own crates
+# stay quick to compile and debuggable.
+[profile.dev.package."*"]
+opt-level = 2
