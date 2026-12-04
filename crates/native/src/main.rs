@@ -7,23 +7,27 @@
 //!            [--bench <seconds>]
 //!        cargo run -p native --release -- --tree-bench <N,N,…|default>
 //!            [--thetas <θ,θ,…>] [--scene <id>] [--set <key>=<value>]...
+//!        cargo run -p native --release -- --kerr-bench <WxH,WxH,…|default>
 //! Run with --help for the scenes and their parameters. Command-line options
 //! override the scenario file.
 //! Controls: drag to orbit, right/shift-drag to pan, scroll to zoom, click a
 //! body or galaxy center to follow it, F cycle what to follow, C recenter,
-//! Space pause, R reset, 1–5 switch integrator (few-body), ↑/↓ speed or
-//! steps per frame, B bloom on/off, T cycle tone mapping, D dark matter on/off,
-//! G cycle force solver (auto/direct/tree), [ and ] opening angle θ,
-//! S print the scenario as JSON, Esc quit.
+//! Space pause, R reset, 1–5 switch integrator (few-body), ↑/↓ speed,
+//! steps per frame or black hole spin, B bloom on/off, T cycle tone mapping,
+//! D dark matter on/off, G cycle force solver (auto/direct/tree), [ and ]
+//! opening angle θ, K cycle the sky behind a black hole, S print the
+//! scenario as JSON, Esc quit.
 //! --bench runs for the given time, prints frame and GPU timings, and exits.
 //! --tree-bench times the Barnes–Hut and direct solvers on a GPU scene at
 //! each N and measures the tree's force error for each θ (no window).
+//! --kerr-bench times a full-resolution pass of the black hole ray tracer
+//! for each black hole scene at each image size (no window).
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use render::{Gpu, Renderer, ToneMap, wgpu};
-use scene::{GPU_PRESETS, Scenario, Scene, Solver, SolverChoice};
+use scene::{BLACK_HOLE_PRESETS, GPU_PRESETS, Scenario, Scene, Solver, SolverChoice};
 use sim_core::IntegratorKind;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -34,22 +38,30 @@ use winit::window::{Window, WindowId};
 
 const USAGE: &str = "usage: native [--scenario <file.json>] [--scene <id>] [--integrator <id>] \
                      [--n <particles>] [--seed <seed>] [--set <key>=<value>]...                      [--solver auto|direct|tree] [--theta <angle>] [--bench <seconds>]
-                            native --tree-bench <N,N,…|default> [--thetas <θ,θ,…>] [--scene <id>] [--set …]";
+                            native --tree-bench <N,N,…|default> [--thetas <θ,θ,…>] [--scene <id>] [--set …]
+                            native --kerr-bench <WxH,WxH,…|default>";
 
 struct Options {
     scenario: Scenario,
     bench: Option<f64>,
     tree_bench: Option<treebench::TreeBench>,
+    kerr_bench: Option<Vec<(u32, u32)>>,
 }
 
+mod kerrbench;
 mod treebench;
 
 fn print_catalog() {
     eprintln!("scenes:");
     for s in scene::catalog() {
         eprintln!("  {:<14} {}", s.id, s.label);
-        if let Some(p) = GPU_PRESETS.iter().find(|p| p.id == s.id) {
-            for spec in p.params {
+        let gpu = GPU_PRESETS.iter().find(|p| p.id == s.id).map(|p| p.params);
+        let hole = BLACK_HOLE_PRESETS
+            .iter()
+            .find(|p| p.id == s.id)
+            .map(|p| p.params);
+        if let Some(params) = gpu.or(hole) {
+            for spec in params {
                 eprintln!(
                     "      --set {}=<{} … {}, default {:.3}>  {}",
                     spec.key, spec.min, spec.max, spec.default, spec.label
@@ -72,6 +84,7 @@ impl Options {
         let mut file: Option<Scenario> = None;
         let mut bench = None;
         let mut tree_bench: Option<treebench::TreeBench> = None;
+        let mut kerr_bench: Option<Vec<(u32, u32)>> = None;
         let mut thetas: Option<Vec<f32>> = None;
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -126,6 +139,22 @@ impl Options {
                             .unwrap_or_else(|| usage("--tree-bench takes counts like 16384,65536"));
                     }
                     tree_bench = Some(tb);
+                }
+                "--kerr-bench" => {
+                    let spec = if value == "default" {
+                        "1280x800,1920x1080,3840x2160"
+                    } else {
+                        value.as_str()
+                    };
+                    kerr_bench = Some(
+                        spec.split(',')
+                            .map(|v| {
+                                let (w, h) = v.trim().split_once('x')?;
+                                Some((w.parse().ok()?, h.parse().ok()?))
+                            })
+                            .collect::<Option<_>>()
+                            .unwrap_or_else(|| usage("--kerr-bench takes sizes like 1920x1080")),
+                    );
                 }
                 "--thetas" => {
                     thetas = Some(
@@ -183,6 +212,7 @@ impl Options {
             scenario,
             bench,
             tree_bench,
+            kerr_bench,
         }
     }
 }
@@ -252,6 +282,10 @@ impl Bench {
         if let Some(g) = s.scene.gpu_run() {
             println!("solver     {}", solver_label(g));
             println!("steps      {} per frame", g.steps_per_frame);
+        }
+        if let Some(b) = s.scene.black_hole() {
+            let (n, max) = b.samples();
+            println!("samples    {n} of {max} per pixel (sim gpu = ray tracing)");
         }
     }
 }
@@ -336,7 +370,22 @@ impl App {
                 )),
                 g.steps_per_frame,
             ),
-            (None, None) => s.scene.id().to_string(),
+            (None, None) => match s.scene.black_hole() {
+                Some(b) => {
+                    let p = s.scene.params();
+                    let get = |k: &str| p.iter().find(|(s, _)| s.key == k).map_or(0.0, |x| x.1);
+                    let (n, max) = b.samples();
+                    format!(
+                        "{} · a {:.3} · i {:.1}° · r {:.1} M · ISCO {:.2} M · samples {n}/{max}",
+                        s.scene.id(),
+                        get("spin"),
+                        get("inclination"),
+                        get("distance"),
+                        b.kerr().isco(),
+                    )
+                }
+                None => s.scene.id().to_string(),
+            },
         };
         s.window.set_title(&format!(
             "Astrophysics Sandbox — {what} · {fps:.0} fps · gpu {gpu} · {}",
@@ -379,7 +428,7 @@ impl ApplicationHandler for App {
         let gpu = pollster::block_on(Gpu::new(&instance, surface, size.width, size.height))
             .unwrap_or_else(|e| panic!("{e}"));
 
-        let scene =
+        let mut scene =
             Scene::from_scenario(&self.opts.scenario).expect("scenario validated in Options");
         let mut renderer = Renderer::new(&gpu, &[]);
         scene.configure_view(&mut renderer);
@@ -410,14 +459,34 @@ impl ApplicationHandler for App {
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
                     Key::Named(NamedKey::Space) => s.scene.paused = !s.scene.paused,
-                    Key::Named(NamedKey::ArrowUp) => match s.scene.gpu_run_mut() {
-                        Some(g) => g.steps_per_frame = (g.steps_per_frame + 1).min(64),
-                        None => s.scene.speed *= 1.5,
-                    },
-                    Key::Named(NamedKey::ArrowDown) => match s.scene.gpu_run_mut() {
-                        Some(g) => g.steps_per_frame = g.steps_per_frame.saturating_sub(1).max(1),
-                        None => s.scene.speed /= 1.5,
-                    },
+                    Key::Named(k @ (NamedKey::ArrowUp | NamedKey::ArrowDown)) => {
+                        let up = k == NamedKey::ArrowUp;
+                        if let Some(b) = s.scene.black_hole() {
+                            let a = b.kerr().a + if up { 0.05 } else { -0.05 };
+                            s.scene.set_param_value("spin", a);
+                        } else if let Some(g) = s.scene.gpu_run_mut() {
+                            g.steps_per_frame = if up {
+                                (g.steps_per_frame + 1).min(64)
+                            } else {
+                                g.steps_per_frame.saturating_sub(1).max(1)
+                            };
+                        } else if up {
+                            s.scene.speed *= 1.5;
+                        } else {
+                            s.scene.speed /= 1.5;
+                        }
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("k") => {
+                        let sky = s
+                            .scene
+                            .params()
+                            .iter()
+                            .find(|(p, _)| p.key == "sky")
+                            .map(|x| x.1);
+                        if let Some(v) = sky {
+                            s.scene.set_param_value("sky", (v + 1.0) % 3.0);
+                        }
+                    }
                     Key::Character(c) if c.eq_ignore_ascii_case("r") => s.scene.reset(),
                     Key::Character(c) if c.eq_ignore_ascii_case("s") => {
                         println!("{}", s.scene.scenario().to_json());
@@ -576,6 +645,10 @@ fn main() {
     let opts = Options::from_args();
     if let Some(tb) = &opts.tree_bench {
         treebench::run(tb);
+        return;
+    }
+    if let Some(sizes) = &opts.kerr_bench {
+        kerrbench::run(sizes);
         return;
     }
     let event_loop = EventLoop::new().expect("failed to create event loop");

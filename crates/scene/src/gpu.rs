@@ -13,8 +13,9 @@ use sim_core::ic::spherical::{self, Hernquist};
 use sim_core::{Particles, ic};
 use sim_gpu::{Energies, GpuNBody, MAX_TREE_PARTICLES, NBodyParams, Solver};
 
-/// An adjustable initial-condition parameter. Changing one rebuilds the
-/// initial conditions and restarts the run.
+/// An adjustable scene parameter: an initial condition of a GPU scene
+/// (changing one rebuilds the initial conditions and restarts the run) or
+/// a setting of a black hole view.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParamSpec {
     pub key: &'static str,
@@ -23,9 +24,12 @@ pub struct ParamSpec {
     pub max: f64,
     pub step: f64,
     pub default: f64,
+    /// Names of the values 0, 1, … when the parameter is a choice (shown
+    /// as a menu); empty for a number.
+    pub choices: &'static [&'static str],
 }
 
-const fn spec(
+pub(crate) const fn spec(
     key: &'static str,
     label: &'static str,
     min: f64,
@@ -40,6 +44,7 @@ const fn spec(
         max,
         step,
         default,
+        choices: &[],
     }
 }
 

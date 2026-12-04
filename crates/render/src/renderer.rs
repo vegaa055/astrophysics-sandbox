@@ -53,6 +53,22 @@ pub struct ParticleSource<'a> {
     pub count: u32,
 }
 
+/// A ray-traced HDR image in a storage buffer: one `vec4<f32>` per pixel,
+/// row-major from the top left, holding (rgb sum, sample count). Drawn
+/// full screen in place of the background, before bloom and tone mapping.
+pub struct ImageSource<'a> {
+    pub buffer: &'a wgpu::Buffer,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ImageUniform {
+    size: [u32; 2],
+    viewport: [f32; 2],
+}
+
 /// Shared by every scene shader; must match `struct Camera` in common.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -168,6 +184,11 @@ pub struct Renderer {
     /// Samples per trail; trail data is `bodies × trail_len` vertices.
     trail_len: u32,
     particles: Option<(wgpu::BindGroup, u32)>,
+    image_pipeline: wgpu::RenderPipeline,
+    image_layout: wgpu::BindGroupLayout,
+    image_uniform: wgpu::Buffer,
+    /// Ray-traced image and its size, drawn instead of the background.
+    image: Option<(wgpu::BindGroup, [u32; 2])>,
     post_fx: Post,
     timer: Option<GpuTimer>,
 }
@@ -222,7 +243,21 @@ impl Renderer {
                 immediate_size: 0,
             })
         };
+        let image_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("image layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ..uniform_entry
+                },
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ..storage_entry(1)
+                },
+            ],
+        });
         let bg_layout = pipeline_layout("background layout", &[]);
+        let image_pl = pipeline_layout("image layout", &[Some(&image_layout)]);
         let points_layout = pipeline_layout("points layout", &[Some(&layout)]);
         let particles_pl = pipeline_layout("particles layout", &[Some(&particles_layout)]);
 
@@ -268,6 +303,8 @@ impl Renderer {
             scene_module(device, "particles", include_str!("shaders/particles.wgsl"));
         let tri = wgpu::PrimitiveTopology::TriangleList;
         let background = pipeline("background", &bg_module, &bg_layout, tri, None);
+        let image_module = device.create_shader_module(wgpu::include_wgsl!("shaders/image.wgsl"));
+        let image_pipeline = pipeline("image", &image_module, &image_pl, tri, None);
         let points_pipeline = pipeline("points", &pts_module, &points_layout, tri, additive);
         let particles_pipeline =
             pipeline("particles", &particle_module, &particles_pl, tri, additive);
@@ -303,6 +340,15 @@ impl Renderer {
             trails: PointBuffer::new(device, &layout, &camera_buf, &[], "trails"),
             trail_len: 0,
             particles: None,
+            image_pipeline,
+            image_layout,
+            image_uniform: device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("image"),
+                size: std::mem::size_of::<ImageUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            }),
+            image: None,
             layout,
             particles_layout,
             camera_buf,
@@ -358,6 +404,28 @@ impl Renderer {
                 ],
             });
             (group, s.count)
+        });
+    }
+
+    /// Draw a ray-traced image full screen instead of the background, or
+    /// stop with `None`. Call again whenever the buffer is reallocated.
+    pub fn set_image_source(&mut self, gpu: &Gpu, source: Option<ImageSource<'_>>) {
+        self.image = source.map(|s| {
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("image"),
+                layout: &self.image_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.image_uniform.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: s.buffer.as_entire_binding(),
+                    },
+                ],
+            });
+            (group, [s.width, s.height])
         });
     }
 
@@ -442,6 +510,14 @@ impl Renderer {
         };
         gpu.queue
             .write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniform));
+        if let Some((_, size)) = &self.image {
+            let u = ImageUniform {
+                size: *size,
+                viewport: [w as f32, h as f32],
+            };
+            gpu.queue
+                .write_buffer(&self.image_uniform, 0, bytemuck::bytes_of(&u));
+        }
 
         let mut encoder = gpu
             .device
@@ -481,7 +557,13 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.background);
+            match &self.image {
+                Some((group, _)) => {
+                    pass.set_pipeline(&self.image_pipeline);
+                    pass.set_bind_group(0, group, &[]);
+                }
+                None => pass.set_pipeline(&self.background),
+            }
             pass.draw(0..3, 0..1);
 
             if self.trail_len >= 2 {

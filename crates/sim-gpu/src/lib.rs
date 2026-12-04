@@ -10,6 +10,9 @@
 //! read back asynchronously whenever the previous readback has finished.
 //!
 //! Everything is f32 (WGSL has no f64), so a softening length is required.
+//!
+//! [`KerrTracer`] (module [`kerr`]) ray traces a Kerr black hole and its
+//! accretion disk, one null geodesic per pixel.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
@@ -18,7 +21,9 @@ use bytemuck::{Pod, Zeroable};
 use sim_core::Particles;
 use wgpu::util::DeviceExt;
 
+pub mod kerr;
 mod tree;
+pub use kerr::{GpuHit, KerrTracer, KerrView, Sky, TracerSettings};
 pub use tree::{MAX_TREE_PARTICLES, TreeStats};
 use tree::{Tree, TreeUniform};
 

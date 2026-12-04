@@ -47,7 +47,7 @@ mod app {
             count: u32,
             seed: u64,
         ) -> Result<App, JsError> {
-            let scene = load(&scene_id, count, seed)?;
+            let mut scene = load(&scene_id, count, seed)?;
             let (width, height) = (canvas.width(), canvas.height());
             let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
                 backends: wgpu::Backends::BROWSER_WEBGPU,
@@ -89,9 +89,12 @@ mod app {
                 .map_or(String::new(), |s| s.label.to_string())
         }
 
-        /// True for large-N scenes integrated on the GPU.
-        pub fn scene_is_gpu(id: &str) -> bool {
-            scene::catalog().iter().any(|s| s.id == id && s.gpu)
+        /// The kind of scene `id`: `few-body`, `gpu` or `black-hole`.
+        pub fn scene_kind(id: &str) -> Option<String> {
+            scene::catalog()
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.kind.id().to_string())
         }
 
         /// Particle counts offered for a GPU scene, ascending (empty otherwise).
@@ -270,6 +273,40 @@ mod app {
             self.scene.gpu_run().is_some()
         }
 
+        /// True for ray-traced black holes.
+        #[wasm_bindgen(getter)]
+        pub fn is_black_hole(&self) -> bool {
+            self.scene.black_hole().is_some()
+        }
+
+        /// Black holes: full-resolution samples per pixel so far.
+        #[wasm_bindgen(getter)]
+        pub fn samples(&self) -> u32 {
+            self.scene.black_hole().map_or(0, |b| b.samples().0)
+        }
+
+        /// Black holes: samples per pixel at which refinement stops.
+        #[wasm_bindgen(getter)]
+        pub fn max_samples(&self) -> u32 {
+            self.scene.black_hole().map_or(0, |b| b.samples().1)
+        }
+
+        /// Black holes: characteristic radii in M as JSON
+        /// `{horizon, isco, photon_prograde, photon_retrograde}`.
+        #[wasm_bindgen(getter)]
+        pub fn radii(&self) -> String {
+            let Some(b) = self.scene.black_hole() else {
+                return "null".into();
+            };
+            let k = b.kerr();
+            let (pro, retro) = k.photon_orbits();
+            serde_json::json!({
+                "horizon": k.horizon(), "isco": k.isco(),
+                "photon_prograde": pro, "photon_retrograde": retro,
+            })
+            .to_string()
+        }
+
         // ---- GPU scene parameters ----
 
         /// GPU scenes: random seed of the initial conditions.
@@ -294,32 +331,32 @@ mod app {
                 .map_err(js)
         }
 
-        /// Initial-condition parameters of a GPU scene, as a JSON array of
-        /// `{key, label, min, max, step, default, value}`.
+        /// The scene's parameters (GPU initial conditions, or black hole
+        /// settings), as a JSON array of `{key, label, min, max, step,
+        /// default, value, choices}`; `choices` names the values 0, 1, … of
+        /// a menu (empty for a number).
         #[wasm_bindgen(getter)]
         pub fn param_specs(&self) -> String {
-            let Some(g) = self.scene.gpu_run() else {
-                return "[]".into();
-            };
-            let specs: Vec<_> = g
-                .preset
-                .params
-                .iter()
-                .zip(g.values())
+            let specs: Vec<_> = self
+                .scene
+                .params()
+                .into_iter()
                 .map(|(s, v)| {
                     serde_json::json!({
                         "key": s.key, "label": s.label, "min": s.min, "max": s.max,
                         "step": s.step, "default": s.default, "value": v,
+                        "choices": s.choices,
                     })
                 })
                 .collect();
             serde_json::Value::Array(specs).to_string()
         }
 
-        /// Set an initial-condition parameter (clamped) and restart; false
-        /// if the scene has no such parameter.
+        /// Set a parameter (clamped): GPU initial conditions restart the
+        /// run, black hole settings apply next frame. False if the scene
+        /// has no such parameter.
         pub fn set_param_value(&mut self, key: &str, value: f64) -> bool {
-            self.scene.set_gpu_value(key, value)
+            self.scene.set_param_value(key, value)
         }
 
         #[wasm_bindgen(getter)]

@@ -8,11 +8,13 @@
 //! * [`integrators`]: leapfrog, velocity Verlet, RK4, Yoshida 4, Hermite 4.
 //! * [`Simulation`]: a system, an integrator and conservation diagnostics.
 //! * [`presets`]: multi-star scenarios (figure-eight, Pythagorean, …).
+//! * [`kerr`]: Kerr black holes and the reference null-geodesic tracer.
 
 pub mod diagnostics;
 pub mod ic;
 pub mod integrators;
 pub mod kepler;
+pub mod kerr;
 pub mod presets;
 pub mod rng;
 mod sim;

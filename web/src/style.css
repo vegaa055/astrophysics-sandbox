@@ -52,6 +52,9 @@ body {
 #panel [data-watch][hidden],
 #panel [data-selfgrav][hidden],
 #panel [data-restricted][hidden],
+#panel [data-sim][hidden],
+#panel [data-bh][hidden],
+#panel [data-gpu-compute][hidden],
 #panel fieldset[hidden] {
   display: none;
 }

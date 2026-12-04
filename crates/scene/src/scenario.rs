@@ -50,7 +50,8 @@ pub struct Scenario {
     /// GPU scenes: Barnes–Hut opening angle.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub theta: Option<f64>,
-    /// GPU scenes: initial-condition parameters by key.
+    /// GPU scenes: initial-condition parameters; black holes: view
+    /// settings. By key.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, f64>,
 }
@@ -193,6 +194,13 @@ impl Scene {
                     }
                 }
             }
+            Content::BlackHole(b) => {
+                for (spec, &v) in b.preset.params.iter().zip(b.values()) {
+                    if v != spec.default {
+                        s.params.insert(spec.key.to_string(), v);
+                    }
+                }
+            }
         }
         s
     }
@@ -201,6 +209,18 @@ impl Scene {
     /// (e.g. `dt` for a few-body scene) are ignored; unknown scenes,
     /// integrators and parameters are errors, so typos don't pass silently.
     pub fn from_scenario(s: &Scenario) -> Result<Self, String> {
+        if let Some(preset) = crate::blackhole::find(&s.scene) {
+            let mut bh = crate::BlackHole::new(preset, None);
+            for (key, &v) in &s.params {
+                if !v.is_finite() {
+                    return Err(format!("{key} must be a number"));
+                }
+                if !bh.set_value(key, v) {
+                    return Err(format!("scene {:?} has no parameter {key:?}", s.scene));
+                }
+            }
+            return Ok(Self::with_content(Content::BlackHole(Box::new(bh)), 0.0));
+        }
         if let Some(preset) = crate::gpu::find(&s.scene) {
             let mut values = preset.default_params();
             for (key, &v) in &s.params {
@@ -285,7 +305,7 @@ mod tests {
     #[test]
     fn changed_settings_survive_json_and_query_round_trips() {
         let mut scene = Scene::load("merger", 4096, 9).unwrap();
-        scene.set_gpu_value("pericenter", 2.5);
+        scene.set_param_value("pericenter", 2.5);
         let g = scene.gpu_run_mut().unwrap();
         g.set_params(0.01, 0.08);
         g.steps_per_frame = 4;
@@ -309,6 +329,32 @@ mod tests {
         let (a, b) = (scene.gpu_run().unwrap(), again.gpu_run().unwrap());
         assert_eq!(a.values(), b.values());
         assert_eq!(a.count(), b.count());
+    }
+
+    #[test]
+    fn black_hole_settings_round_trip() {
+        let mut scene = Scene::load("kerr", 0, 0).unwrap();
+        assert!(scene.set_param_value("spin", -0.5));
+        assert!(scene.set_param_value("sky", 1.4));
+        assert!(scene.set_param_value("inclination", 500.0));
+        assert!(!scene.set_param_value("nope", 1.0));
+        let s = scene.scenario();
+        assert_eq!(s.params.get("spin"), Some(&-0.5));
+        assert_eq!(s.params.get("sky"), Some(&1.0));
+        assert_eq!(s.params.get("inclination"), Some(&179.0));
+        let again =
+            Scene::from_scenario(&Scenario::from_query(&s.to_query()).unwrap().unwrap()).unwrap();
+        assert_eq!(again.scenario(), s);
+        assert!(bad_black_hole());
+    }
+
+    fn bad_black_hole() -> bool {
+        Scene::from_scenario(
+            &Scenario::from_query("scene=kerr&p.mass=2")
+                .unwrap()
+                .unwrap(),
+        )
+        .is_err()
     }
 
     #[test]

@@ -36,7 +36,7 @@ impl Default for TreeBench {
     }
 }
 
-fn device() -> (wgpu::Device, wgpu::Queue, String) {
+pub fn device() -> (wgpu::Device, wgpu::Queue, String) {
     let instance = wgpu::Instance::new(
         wgpu::InstanceDescriptor {
             backends: wgpu::Backends::PRIMARY,
@@ -63,7 +63,7 @@ fn device() -> (wgpu::Device, wgpu::Queue, String) {
     (device, queue, format!("{} ({:?})", info.name, info.backend))
 }
 
-fn wait(device: &wgpu::Device) {
+pub fn wait(device: &wgpu::Device) {
     device
         .poll(wgpu::PollType::Wait {
             submission_index: None,

@@ -11,7 +11,7 @@
 
     <aside id="panel" hidden>
       <div class="title">
-        <span>Astrophysics Sandbox <span class="phase">phase 4</span></span>
+        <span>Astrophysics Sandbox <span class="phase">phase 5</span></span>
         <button id="collapse" type="button" aria-expanded="true" aria-controls="panel-body" title="Hide panel">–</button>
       </div>
       <div id="panel-body">
@@ -47,10 +47,6 @@
             <input id="seed" type="number" min="0" step="1" inputmode="numeric" />
             <button id="reseed" type="button" title="New random seed">new</button>
           </div>
-          <fieldset id="ic-params" hidden>
-            <legend>initial conditions</legend>
-            <div id="ic-param-rows"></div>
-          </fieldset>
           <label class="row">
             <span>steps/frame</span>
             <input id="steps" type="range" min="1" max="16" step="1" />
@@ -79,13 +75,18 @@
           </label>
         </section>
 
-        <div class="row">
+        <fieldset id="ic-params" hidden>
+          <legend id="ic-legend">initial conditions</legend>
+          <div id="ic-param-rows"></div>
+        </fieldset>
+
+        <div class="row" data-sim>
           <label for="follow">follow</label>
           <select id="follow"></select>
           <button id="recenter" type="button" title="Stop following and look at the origin (C)">center</button>
         </div>
 
-        <div class="buttons">
+        <div class="buttons" data-sim>
           <button id="pause" type="button">Pause</button>
           <button id="reset" type="button">Reset</button>
         </div>
@@ -99,8 +100,12 @@
         <div id="notice" role="status" hidden></div>
 
         <dl class="stats">
-          <dt>time</dt><dd id="stat-time">–</dd>
-          <dt>steps / frame</dt><dd id="stat-steps">–</dd>
+          <dt data-sim>time</dt><dd data-sim id="stat-time">–</dd>
+          <dt data-sim>steps / frame</dt><dd data-sim id="stat-steps">–</dd>
+          <dt data-bh title="Outer event horizon r₊ = M + √(M² − a²)">horizon r₊</dt><dd data-bh id="stat-horizon">–</dd>
+          <dt data-bh title="Innermost stable circular orbit (Bardeen, Press &amp; Teukolsky 1972): the disk's inner edge">ISCO</dt><dd data-bh id="stat-isco">–</dd>
+          <dt data-bh title="Circular photon orbits in the equatorial plane, co- and counter-rotating with the hole">photon orbits</dt><dd data-bh id="stat-photon">–</dd>
+          <dt data-bh title="Full-resolution rays per pixel accumulated so far (anti-aliasing); refinement restarts whenever the view changes">samples / pixel</dt><dd data-bh id="stat-samples">–</dd>
           <dt data-gpu>gravity</dt><dd data-gpu id="stat-solver">–</dd>
           <dt data-few>last step</dt><dd data-few id="stat-dt">–</dd>
           <dt data-restricted>gravitating</dt><dd data-restricted id="stat-sources">–</dd>
@@ -150,10 +155,11 @@
           <dt>adapter</dt><dd id="perf-adapter">–</dd>
           <dt>fps</dt><dd id="perf-fps">–</dd>
           <dt>frame (cpu)</dt><dd id="perf-cpu">–</dd>
-          <dt data-gpu>simulation (gpu)</dt><dd data-gpu id="perf-sim">–</dd>
+          <dt data-gpu-compute id="perf-sim-label">simulation (gpu)</dt><dd data-gpu-compute id="perf-sim">–</dd>
           <dt>render (gpu)</dt><dd id="perf-gpu">–</dd>
         </dl>
-        <div class="hint">click a body to follow it · drag to orbit · right- or shift-drag to pan · scroll to zoom · space pause · R reset · C recenter</div>
+        <div class="hint" data-sim>click a body to follow it · drag to orbit · right- or shift-drag to pan · scroll to zoom · space pause · R reset · C recenter</div>
+        <div class="hint" data-bh>drag up/down to change the inclination, sideways to turn the sky · scroll to move closer or further</div>
       </div>
     </aside>
 

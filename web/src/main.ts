@@ -25,6 +25,7 @@ const ui = {
   seed: $<HTMLInputElement>("seed"),
   reseed: $<HTMLButtonElement>("reseed"),
   icParams: $<HTMLFieldSetElement>("ic-params"),
+  icLegend: $("ic-legend"),
   icParamRows: $("ic-param-rows"),
   follow: $<HTMLSelectElement>("follow"),
   recenter: $<HTMLButtonElement>("recenter"),
@@ -62,12 +63,17 @@ const ui = {
     watchE: $("stat-watch-e"),
     watchEmax: $("stat-watch-emax"),
     watchInc: $("stat-watch-inc"),
+    horizon: $("stat-horizon"),
+    isco: $("stat-isco"),
+    photon: $("stat-photon"),
+    samples: $("stat-samples"),
   },
   perf: {
     adapter: $("perf-adapter"),
     fps: $("perf-fps"),
     cpu: $("perf-cpu"),
     sim: $("perf-sim"),
+    simLabel: $("perf-sim-label"),
     gpu: $("perf-gpu"),
   },
 };
@@ -133,6 +139,15 @@ interface ParamSpec {
   step: number;
   default: number;
   value: number;
+  /** Names of the values 0, 1, … of a menu; empty for a number. */
+  choices: string[];
+}
+
+interface Radii {
+  horizon: number;
+  isco: number;
+  photon_prograde: number;
+  photon_retrograde: number;
 }
 
 /** Up to 3 significant digits, without trailing zeros. */
@@ -182,11 +197,17 @@ async function main() {
 
   // ---- panel state from the app ----
   const showKind = () => {
+    const hole = app.is_black_hole;
     ui.fewControls.hidden = !app.is_few_body;
     ui.gpuControls.hidden = !app.is_gpu;
     const watch = app.watch_e !== undefined;
     for (const el of document.querySelectorAll<HTMLElement>("[data-few]")) el.hidden = !app.is_few_body;
     for (const el of document.querySelectorAll<HTMLElement>("[data-gpu]")) el.hidden = !app.is_gpu;
+    for (const el of document.querySelectorAll<HTMLElement>("[data-sim]")) el.hidden = hole;
+    for (const el of document.querySelectorAll<HTMLElement>("[data-bh]")) el.hidden = !hole;
+    for (const el of document.querySelectorAll<HTMLElement>("[data-gpu-compute]")) el.hidden = !app.is_gpu && !hole;
+    ui.perf.simLabel.textContent = hole ? "ray tracing (gpu)" : "simulation (gpu)";
+    ui.icLegend.textContent = hole ? "black hole and view" : "initial conditions";
     for (const el of document.querySelectorAll<HTMLElement>("[data-watch]")) el.hidden = !watch;
     // Restricted encounters: test particles feel only a few point masses, whose
     // (parabolic) orbit has E ≈ 0, so relative energy error means nothing.
@@ -194,37 +215,56 @@ async function main() {
     const restricted = app.is_gpu && sources < app.count;
     for (const el of document.querySelectorAll<HTMLElement>("[data-restricted]")) el.hidden = !restricted;
     for (const el of document.querySelectorAll<HTMLElement>("[data-selfgrav]")) {
-      el.hidden = restricted || (el.dataset.gpu !== undefined && !app.is_gpu);
+      el.hidden = hole || restricted || (el.dataset.gpu !== undefined && !app.is_gpu);
     }
     ui.stat.sources.textContent = `${sources} of ${app.count.toLocaleString()}`;
   };
 
-  // Initial-condition sliders, built from the scene's parameter list. Rows
-  // are rebuilt only when the scene changes, so a slider keeps focus.
+  // Parameter controls (GPU initial conditions, black hole settings),
+  // built from the scene's parameter list: sliders, or menus for choices.
+  // Rows are rebuilt only when the scene changes, so a control keeps focus.
   let paramSignature = "";
   const syncParams = () => {
     const specs: ParamSpec[] = JSON.parse(app.param_specs);
     const signature = `${app.scene_id}:${specs.map((s) => s.key).join(",")}`;
     ui.icParams.hidden = specs.length === 0;
+    // Black hole settings apply live (the image refines progressively);
+    // GPU initial conditions take a moment to rebuild, so only on release.
+    const live = app.is_black_hole;
     if (signature !== paramSignature) {
       paramSignature = signature;
       ui.icParamRows.replaceChildren(
         ...specs.map((spec) => {
           const row = document.createElement("label");
           row.className = "row";
-          row.title = `default ${fmtValue(spec.default)}`;
           const name = document.createElement("span");
           name.textContent = spec.label;
+          if (spec.choices.length > 0) {
+            const select = document.createElement("select");
+            select.dataset.key = spec.key;
+            spec.choices.forEach((c, i) => select.add(new Option(c, String(i))));
+            select.addEventListener("change", () => {
+              app.set_param_value(spec.key, Number(select.value));
+              if (live) writeUrl(app);
+              else restartRun();
+            });
+            row.append(name, select);
+            return row;
+          }
+          row.title = `default ${fmtValue(spec.default)}`;
           const input = document.createElement("input");
           input.type = "range";
           Object.assign(input, { min: String(spec.min), max: String(spec.max), step: String(spec.step) });
           input.dataset.key = spec.key;
           const out = document.createElement("output");
-          input.addEventListener("input", () => (out.textContent = fmtValue(Number(input.value))));
-          // Rebuilding the initial conditions takes a moment: only on release.
+          input.addEventListener("input", () => {
+            out.textContent = fmtValue(Number(input.value));
+            if (live) app.set_param_value(spec.key, Number(input.value));
+          });
           input.addEventListener("change", () => {
             app.set_param_value(spec.key, Number(input.value));
-            restartRun();
+            if (live) writeUrl(app);
+            else restartRun();
           });
           row.append(name, input, out);
           return row;
@@ -232,10 +272,13 @@ async function main() {
       );
     }
     for (const spec of specs) {
-      const input = ui.icParamRows.querySelector<HTMLInputElement>(`input[data-key="${spec.key}"]`);
-      if (!input) continue;
-      input.value = String(spec.value);
-      (input.nextElementSibling as HTMLOutputElement).textContent = fmtValue(spec.value);
+      const el = ui.icParamRows.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-key="${spec.key}"]`);
+      // Leave a control alone while the user is working it.
+      if (!el || el === document.activeElement) continue;
+      el.value = String(spec.value);
+      if (el instanceof HTMLInputElement) {
+        (el.nextElementSibling as HTMLOutputElement).textContent = fmtValue(spec.value);
+      }
     }
   };
 
@@ -542,6 +585,20 @@ async function main() {
       ui.perf.fps.textContent = (frames / elapsed).toFixed(0);
       ui.perf.cpu.textContent = fmtMs(cpuSum / frames);
       ui.perf.gpu.textContent = fmtMs(app.gpu_time_ms);
+      if (app.is_black_hole) {
+        const r: Radii = JSON.parse(app.radii);
+        ui.stat.horizon.textContent = `${r.horizon.toFixed(3)} M`;
+        ui.stat.isco.textContent = `${r.isco.toFixed(3)} M`;
+        ui.stat.photon.textContent = `${r.photon_prograde.toFixed(2)}, ${r.photon_retrograde.toFixed(2)} M`;
+        const done = app.samples >= app.max_samples;
+        ui.stat.samples.textContent = done ? `${app.max_samples} (done)` : `${app.samples} of ${app.max_samples}`;
+        ui.perf.sim.textContent = done ? "idle" : fmtMs(app.sim_time_ms);
+        // The camera moves inclination and distance: keep the sliders and
+        // the shareable link in step.
+        syncParams();
+        const query = `?${app.scenario_query}`;
+        if (query !== location.search) writeUrl(app);
+      }
       ui.stat.time.textContent = formatTime(app.time);
       ui.stat.energy.textContent = fmtExp(app.energy_error);
       if (app.is_few_body) {
@@ -555,7 +612,7 @@ async function main() {
           ui.stat.watchEmax.textContent = maxWatchE.toFixed(3);
           ui.stat.watchInc.textContent = `${inc.toFixed(1)}°`;
         }
-      } else {
+      } else if (app.is_gpu) {
         ui.stat.steps.textContent = (stepSum / frames).toFixed(1);
         ui.stat.steps.classList.remove("warn");
         const q = app.virial_ratio;

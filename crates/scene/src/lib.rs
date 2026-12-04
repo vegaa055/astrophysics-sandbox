@@ -1,7 +1,9 @@
-//! What is on screen: a few-body simulation on the CPU with orbit trails, or
-//! a large-N system integrated on the GPU. Shared by the browser and desktop
-//! builds, which call [`Scene::frame`] once per displayed frame.
+//! What is on screen: a few-body simulation on the CPU with orbit trails, a
+//! large-N system integrated on the GPU, or a Kerr black hole ray traced on
+//! the GPU. Shared by the browser and desktop builds, which call
+//! [`Scene::frame`] once per displayed frame.
 
+mod blackhole;
 mod gpu;
 mod scenario;
 mod trails;
@@ -13,6 +15,7 @@ use sim_core::integrators::IntegratorKind;
 use sim_core::kepler;
 use sim_core::presets::{self, Preset};
 
+pub use blackhole::{BLACK_HOLE_PRESETS, BlackHole, BlackHolePreset};
 pub use gpu::{
     AUTO_TREE_SOURCES, DEFAULT_THETA, GPU_PRESETS, GpuPreset, GpuRun, MAX_DIRECT_SOURCES,
     ParamSpec, SolverChoice,
@@ -32,28 +35,53 @@ const TRAIL_SAMPLES_PER_SECOND: f64 = 240.0;
 /// encounter slows the playback instead of freezing the page.
 pub const MAX_STEPS_PER_FRAME: usize = 20_000;
 
+/// The kinds of scene.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SceneKind {
+    /// A few bodies integrated on the CPU in f64.
+    FewBody,
+    /// Many particles integrated on the GPU.
+    Gpu,
+    /// A Kerr black hole, ray traced on the GPU.
+    BlackHole,
+}
+
+impl SceneKind {
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::FewBody => "few-body",
+            Self::Gpu => "gpu",
+            Self::BlackHole => "black-hole",
+        }
+    }
+}
+
 /// A scene id and label, for building menus.
 #[derive(Clone, Copy, Debug)]
 pub struct SceneInfo {
     pub id: &'static str,
     pub label: &'static str,
-    /// Integrated on the GPU (large N) rather than the CPU (few-body).
-    pub gpu: bool,
+    pub kind: SceneKind,
 }
 
-/// Every scene: few-body presets first, then GPU scenes.
+/// Every scene: few-body presets, then GPU scenes, then black holes.
 pub fn catalog() -> Vec<SceneInfo> {
     let few = presets::PRESETS.iter().map(|p| SceneInfo {
         id: p.id,
         label: p.label,
-        gpu: false,
+        kind: SceneKind::FewBody,
     });
     let many = GPU_PRESETS.iter().map(|p| SceneInfo {
         id: p.id,
         label: p.label,
-        gpu: true,
+        kind: SceneKind::Gpu,
     });
-    few.chain(many).collect()
+    let holes = BLACK_HOLE_PRESETS.iter().map(|p| SceneInfo {
+        id: p.id,
+        label: p.label,
+        kind: SceneKind::BlackHole,
+    });
+    few.chain(many).chain(holes).collect()
 }
 
 /// What happened during the last [`Scene::frame`].
@@ -108,6 +136,7 @@ impl FewBody {
 pub enum Content {
     FewBody(Box<FewBody>),
     Gpu(Box<GpuRun>),
+    BlackHole(Box<BlackHole>),
 }
 
 /// Orbital elements of a watched hierarchical triple (e.g. Kozai–Lidov).
@@ -142,6 +171,10 @@ impl Scene {
             let run = GpuRun::new(preset, count, seed, None);
             return Some(Self::with_content(Content::Gpu(Box::new(run)), 0.0));
         }
+        if let Some(preset) = blackhole::find(id) {
+            let bh = BlackHole::new(preset, None);
+            return Some(Self::with_content(Content::BlackHole(Box::new(bh)), 0.0));
+        }
         let preset = presets::find(id)?;
         let sim = preset.simulation();
         let trails = Trails::new(sim.system.len(), TRAIL_SAMPLES);
@@ -172,6 +205,15 @@ impl Scene {
         match &self.content {
             Content::FewBody(f) => f.preset.id,
             Content::Gpu(g) => g.preset.id,
+            Content::BlackHole(b) => b.preset.id,
+        }
+    }
+
+    pub fn kind(&self) -> SceneKind {
+        match &self.content {
+            Content::FewBody(_) => SceneKind::FewBody,
+            Content::Gpu(_) => SceneKind::Gpu,
+            Content::BlackHole(_) => SceneKind::BlackHole,
         }
     }
 
@@ -179,35 +221,56 @@ impl Scene {
         match &self.content {
             Content::FewBody(f) => f.preset.description,
             Content::Gpu(g) => g.preset.description,
+            Content::BlackHole(b) => b.preset.description,
         }
     }
 
     pub fn few_body(&self) -> Option<&FewBody> {
         match &self.content {
             Content::FewBody(f) => Some(f),
-            Content::Gpu(_) => None,
+            _ => None,
         }
     }
 
     pub fn gpu_run(&self) -> Option<&GpuRun> {
         match &self.content {
             Content::Gpu(g) => Some(g),
-            Content::FewBody(_) => None,
+            _ => None,
         }
     }
 
     pub fn gpu_run_mut(&mut self) -> Option<&mut GpuRun> {
         match &mut self.content {
             Content::Gpu(g) => Some(g),
-            Content::FewBody(_) => None,
+            _ => None,
         }
     }
 
-    /// Simulation time.
+    pub fn black_hole(&self) -> Option<&BlackHole> {
+        match &self.content {
+            Content::BlackHole(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    /// The scene's adjustable parameters with their current values: GPU
+    /// initial conditions or black hole settings (empty for few-body
+    /// scenes).
+    pub fn params(&self) -> Vec<(ParamSpec, f64)> {
+        let (specs, values) = match &self.content {
+            Content::Gpu(g) => (g.preset.params, g.values()),
+            Content::BlackHole(b) => (b.preset.params, b.values()),
+            Content::FewBody(_) => return vec![],
+        };
+        specs.iter().copied().zip(values.iter().copied()).collect()
+    }
+
+    /// Simulation time (0 for black holes).
     pub fn time(&self) -> f64 {
         match &self.content {
             Content::FewBody(f) => f.sim.system.time,
             Content::Gpu(g) => g.time(),
+            Content::BlackHole(_) => 0.0,
         }
     }
 
@@ -216,6 +279,7 @@ impl Scene {
         match &self.content {
             Content::FewBody(f) => f.sim.steps(),
             Content::Gpu(g) => g.steps(),
+            Content::BlackHole(_) => 0,
         }
     }
 
@@ -227,6 +291,7 @@ impl Scene {
             Content::FewBody(f) => Some(f.sim.drift().energy),
             Content::Gpu(g) if g.is_restricted() => None,
             Content::Gpu(g) => g.energies().map(|(base, e)| e.energy_error(&base)),
+            Content::BlackHole(_) => None,
         }
     }
 
@@ -234,6 +299,7 @@ impl Scene {
         match &self.content {
             Content::FewBody(f) => f.sim.system.len(),
             Content::Gpu(g) => g.count(),
+            Content::BlackHole(_) => 0,
         }
     }
 
@@ -261,6 +327,7 @@ impl Scene {
                 .map(|i| format!("body {} (m = {:.3})", i + 1, f.sim.system.particles.mass[i]))
                 .collect(),
             Content::Gpu(g) => g.tracked_labels().iter().map(|s| s.to_string()).collect(),
+            Content::BlackHole(_) => vec![],
         }
     }
 
@@ -268,6 +335,7 @@ impl Scene {
         match &self.content {
             Content::FewBody(f) => f.sim.system.len(),
             Content::Gpu(g) => g.tracked_labels().len(),
+            Content::BlackHole(_) => 0,
         }
     }
 
@@ -276,6 +344,7 @@ impl Scene {
         match &self.content {
             Content::FewBody(f) => f.sim.system.particles.pos.get(k).map(|x| x.as_vec3()),
             Content::Gpu(g) => g.tracked_position(k),
+            Content::BlackHole(_) => None,
         }
     }
 
@@ -312,6 +381,7 @@ impl Scene {
                 f.restart_trails();
             }
             Content::Gpu(g) => g.reset(),
+            Content::BlackHole(_) => {}
         }
         self.dirty = true;
     }
@@ -331,14 +401,19 @@ impl Scene {
         Ok(())
     }
 
-    /// Set GPU initial-condition parameter `key` and restart; false if the
-    /// scene has no such parameter.
-    pub fn set_gpu_value(&mut self, key: &str, value: f64) -> bool {
-        let changed = self.gpu_run_mut().is_some_and(|g| g.set_value(key, value));
-        if changed {
-            self.dirty = true;
+    /// Set parameter `key` (see [`params`](Self::params)): a GPU initial
+    /// condition (restarts the run) or a black hole setting (takes effect
+    /// next frame). False if the scene has no such parameter.
+    pub fn set_param_value(&mut self, key: &str, value: f64) -> bool {
+        match &mut self.content {
+            Content::Gpu(g) => {
+                let changed = g.set_value(key, value);
+                self.dirty |= changed;
+                changed
+            }
+            Content::BlackHole(b) => b.set_value(key, value),
+            Content::FewBody(_) => false,
         }
-        changed
     }
 
     /// Switch integrator and restart. `param` is dt, or η when adaptive;
@@ -353,8 +428,9 @@ impl Scene {
     }
 
     /// Camera and sprite settings suited to this scene. Call once after loading.
-    pub fn configure_view(&self, renderer: &mut Renderer) {
-        match &self.content {
+    pub fn configure_view(&mut self, renderer: &mut Renderer) {
+        match &mut self.content {
+            Content::BlackHole(b) => b.configure_camera(&mut renderer.camera),
             Content::Gpu(g) => {
                 let encounter = g.tracked_labels().len() >= 2;
                 let disk = !g.tracked_labels().is_empty();
@@ -398,6 +474,7 @@ impl Scene {
     /// the scene and post-processing.
     pub fn frame(&mut self, renderer: &mut Renderer, gpu: &mut Gpu, dt: f64) -> FrameStats {
         let mut stats = self.update(dt);
+        let attach = self.dirty;
         self.sync(renderer, gpu);
         if let Some(target) = self.follow.and_then(|k| self.follow_position(k)) {
             // Ease towards the target so jumps (readback cadence, picking)
@@ -421,6 +498,7 @@ impl Scene {
             Content::FewBody(_) => {
                 renderer.frame(gpu, dt as f32, |_, _| {});
             }
+            Content::BlackHole(b) => b.frame(renderer, gpu, dt as f32, attach),
         }
         self.last_frame = stats;
         stats
@@ -442,6 +520,7 @@ impl Scene {
         match &mut self.content {
             Content::Gpu(g) => {
                 if self.dirty {
+                    renderer.set_image_source(gpu, None);
                     renderer.set_points(gpu, &[]);
                     renderer.set_trails(gpu, &[], 0);
                     g.detach();
@@ -452,6 +531,7 @@ impl Scene {
             Content::FewBody(f) => {
                 if self.dirty {
                     renderer.set_particle_source(gpu, None);
+                    renderer.set_image_source(gpu, None);
                 }
                 let n = f.sim.system.len();
                 let points: Vec<PointVertex> = f
@@ -466,6 +546,15 @@ impl Scene {
                 renderer.update_points(gpu, &points);
                 let (data, samples) = f.trails.vertices(|i| body_color(i, n));
                 renderer.set_trails(gpu, data, samples as u32);
+            }
+            Content::BlackHole(_) => {
+                if self.dirty {
+                    // The image source is attached in BlackHole::frame,
+                    // once the tracer exists.
+                    renderer.set_particle_source(gpu, None);
+                    renderer.set_points(gpu, &[]);
+                    renderer.set_trails(gpu, &[], 0);
+                }
             }
         }
         self.dirty = false;
@@ -490,8 +579,8 @@ mod tests {
         for info in catalog() {
             let scene = Scene::load(info.id, 1000, 1).expect(info.id);
             assert_eq!(scene.id(), info.id);
-            assert_eq!(scene.gpu_run().is_some(), info.gpu);
-            if info.gpu {
+            assert_eq!(scene.kind(), info.kind);
+            if info.kind == SceneKind::Gpu {
                 assert_eq!(scene.body_count(), 1000);
             }
         }
