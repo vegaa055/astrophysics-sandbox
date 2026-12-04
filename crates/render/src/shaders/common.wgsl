@@ -45,10 +45,14 @@ struct SpriteOut {
 
 // A camera-facing quad of constant pixel size around world point `p`.
 fn sprite(p: vec3<f32>, vi: u32, color: vec3<f32>) -> SpriteOut {
+    return sprite_sized(p, vi, color, camera.point_size_px);
+}
+
+fn sprite_sized(p: vec3<f32>, vi: u32, color: vec3<f32>, size_px: f32) -> SpriteOut {
     let corner = CORNERS[vi];
     var clip = camera.view_proj * vec4<f32>(p, 1.0);
     // Offset in NDC, scaled by w so the sprite keeps a fixed size in pixels.
-    clip += vec4<f32>(corner * camera.point_size_px / camera.viewport * clip.w, 0.0, 0.0);
+    clip += vec4<f32>(corner * size_px / camera.viewport * clip.w, 0.0, 0.0);
     var o: SpriteOut;
     o.pos = clip;
     o.corner = corner;

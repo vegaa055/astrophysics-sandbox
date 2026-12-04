@@ -23,6 +23,18 @@ impl Trails {
         }
     }
 
+    pub fn bodies(&self) -> usize {
+        self.bodies
+    }
+
+    /// Drop body `b`'s trail (it merged into another body).
+    pub fn remove(&mut self, b: usize) {
+        if b < self.bodies {
+            self.ring.drain(b * self.len..(b + 1) * self.len);
+            self.bodies -= 1;
+        }
+    }
+
     pub fn clear(&mut self) {
         self.head = 0;
         self.filled = 0;

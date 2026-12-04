@@ -6,12 +6,20 @@
 //! radius in units of M, and its yaw the azimuth (which only turns the
 //! sky). Inclination and distance are also parameters, so they show in the
 //! panel and are saved in scenarios; whichever moved last wins.
+//!
+//! A scene can have a backdrop: a live GPU N-body simulation (a galaxy
+//! merger) behind the hole. Each frame it is rendered into a cube map
+//! around the hole ([`EnvironmentMap`]), and every pixel looks the cube up
+//! in the direction its rays escaped to, so the lensing of the moving
+//! galaxies costs one texture lookup per pixel once the ray directions
+//! have converged.
 
-use render::{Gpu, ImageSource, OrbitCamera, Renderer};
+use glam::{Mat3, Vec3};
+use render::{EnvironmentMap, EnvironmentSource, Gpu, ImageSource, OrbitCamera, Renderer};
 use sim_core::kerr::Kerr;
-use sim_gpu::{KerrTracer, KerrView, Sky};
+use sim_gpu::{KerrTracer, KerrView, Lens, Sky};
 
-use crate::gpu::{ParamSpec, spec};
+use crate::gpu::{GpuRun, ParamSpec, spec};
 
 /// A black hole scene: a label and the defaults of its parameters.
 #[derive(Debug)]
@@ -20,6 +28,8 @@ pub struct BlackHolePreset {
     pub label: &'static str,
     pub description: &'static str,
     pub params: &'static [ParamSpec],
+    /// A GPU scene (preset id and particle count) behind the hole.
+    pub backdrop: Option<(&'static str, usize)>,
 }
 
 impl BlackHolePreset {
@@ -40,7 +50,7 @@ const fn params(
     fov: f64,
     disk_outer: f64,
     sky: f64,
-) -> [ParamSpec; 9] {
+) -> [ParamSpec; 10] {
     [
         spec("spin", "spin a/M", -0.998, 0.998, 0.001, spin),
         spec("inclination", "inclination °", 1.0, 179.0, 0.1, inclination),
@@ -75,13 +85,44 @@ const fn params(
             ..spec("sky", "sky", 0.0, 2.0, 1.0, sky)
         },
         spec("sky_gain", "sky brightness", 0.0, 4.0, 0.05, 1.0),
+        ParamSpec {
+            choices: &["geodesic", "thin lens"],
+            ..spec("lens", "light bending", 0.0, 1.0, 1.0, 0.0)
+        },
     ]
 }
 
-const KERR: [ParamSpec; 9] = params(0.9, 80.0, 30.0, 40.0, 20.0, 0.0);
-const SCHWARZSCHILD: [ParamSpec; 9] = params(0.0, 80.0, 30.0, 40.0, 20.0, 0.0);
-const RETROGRADE: [ParamSpec; 9] = params(-0.9, 80.0, 30.0, 40.0, 20.0, 0.0);
-const SHADOW: [ParamSpec; 9] = params(0.998, 90.0, 60.0, 22.0, 0.0, 1.0);
+/// `base` plus the settings of a backdrop.
+const fn with_backdrop(b: [ParamSpec; 10], distance: f64) -> [ParamSpec; 12] {
+    [
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        spec(
+            "backdrop_distance",
+            "backdrop distance",
+            10.0,
+            400.0,
+            1.0,
+            distance,
+        ),
+        spec("backdrop_gain", "backdrop brightness", 0.0, 8.0, 0.05, 1.0),
+    ]
+}
+
+const KERR: [ParamSpec; 10] = params(0.9, 80.0, 30.0, 40.0, 20.0, 0.0);
+const SCHWARZSCHILD: [ParamSpec; 10] = params(0.0, 80.0, 30.0, 40.0, 20.0, 0.0);
+const RETROGRADE: [ParamSpec; 10] = params(-0.9, 80.0, 30.0, 40.0, 20.0, 0.0);
+const SHADOW: [ParamSpec; 10] = params(0.998, 90.0, 60.0, 22.0, 0.0, 1.0);
+const LENSED_MERGER: [ParamSpec; 12] =
+    with_backdrop(params(0.9, 80.0, 100.0, 40.0, 0.0, 2.0), 120.0);
 
 pub static BLACK_HOLE_PRESETS: &[BlackHolePreset] = &[
     BlackHolePreset {
@@ -92,6 +133,7 @@ pub static BLACK_HOLE_PRESETS: &[BlackHolePreset] = &[
             hole; the approaching (left) side is Doppler-boosted and bluer, the receding side dimmer \
             and redder. Drag to change the inclination, scroll to change the distance.",
         params: &KERR,
+        backdrop: None,
     },
     BlackHolePreset {
         id: "schwarzschild",
@@ -100,6 +142,7 @@ pub static BLACK_HOLE_PRESETS: &[BlackHolePreset] = &[
             from far away) and the disk starts at the ISCO, 6 M. Beaming still brightens the \
             approaching side.",
         params: &SCHWARZSCHILD,
+        backdrop: None,
     },
     BlackHolePreset {
         id: "kerr-retrograde",
@@ -108,6 +151,7 @@ pub static BLACK_HOLE_PRESETS: &[BlackHolePreset] = &[
             disk's inner edge sits much further from the shadow, and the shadow's flattened side \
             swaps to the right.",
         params: &RETROGRADE,
+        backdrop: None,
     },
     BlackHolePreset {
         id: "kerr-shadow",
@@ -116,6 +160,19 @@ pub static BLACK_HOLE_PRESETS: &[BlackHolePreset] = &[
             edge-on is D-shaped, flattened and shifted on the side where photons orbit with the \
             spin. The grid shows how strongly the sky is lensed near the photon ring.",
         params: &SHADOW,
+        backdrop: None,
+    },
+    BlackHolePreset {
+        id: "lensed-merger",
+        label: "Galaxy merger behind a Kerr hole",
+        description: "A live galaxy merger (32k particles on the GPU) far behind a spinning black \
+            hole. The galaxies are drawn into a cube map around the hole each frame and seen \
+            through the traced rays: the merger is pulled into arcs, an Einstein ring and a second, \
+            inverted image just outside the shadow. Drag sideways to move the hole off the line of \
+            sight; switch light bending to the thin-lens approximation to compare it with the full \
+            geodesics, which differ only close to the shadow.",
+        params: &LENSED_MERGER,
+        backdrop: Some(("merger", 32_768)),
     },
 ];
 
@@ -134,6 +191,49 @@ pub struct BlackHole {
     ms_per_mray: Option<f64>,
     /// Rays traced in the frame before, whose time the renderer reports.
     last_rays: u64,
+    backdrop: Option<Backdrop>,
+    /// What the attached image source was made for: the tracer's buffer
+    /// generation and the inclination (the backdrop's rotation).
+    attached: Option<(u64, u32)>,
+}
+
+/// A GPU scene behind the hole and its cube map.
+struct Backdrop {
+    run: GpuRun,
+    env: Option<EnvironmentMap>,
+}
+
+/// Faces of the backdrop's cube map, in texels.
+const ENVIRONMENT_SIZE: u32 = 512;
+
+/// The world direction, from the backdrop's centre, of the hole and the
+/// observer at azimuth 0: the merger (in the xy plane) is seen nearly
+/// face-on, a little from above and to the side.
+fn backdrop_axis() -> Vec3 {
+    Vec3::new(0.25, 0.35, 1.0).normalize()
+}
+
+/// Where the hole sits relative to the backdrop's centre: on its axis at
+/// `distance`, shifted sideways by a few degrees, so the merger is lensed
+/// into a bright arc and a fainter counter-image rather than a symmetric
+/// ring (dragging sideways changes the offset).
+fn backdrop_center(distance: f32) -> Vec3 {
+    let u = backdrop_axis();
+    distance * (u + 0.06 * u.cross(Vec3::Y).normalize())
+}
+
+/// Turns directions in the hole's frame (z along the spin) into the
+/// backdrop's world frame, such that an observer at inclination `theta` and
+/// azimuth 0 looks along the backdrop's axis, with the spin axis up.
+/// Changing the inclination thus tilts the hole in front of the backdrop;
+/// changing the azimuth moves the hole off the line of sight.
+fn backdrop_rotation(theta: f32) -> Mat3 {
+    let (s, c) = theta.sin_cos();
+    let n = Vec3::new(s, 0.0, c);
+    let up = Vec3::new(-c, 0.0, s);
+    let u = backdrop_axis();
+    let up_w = (Vec3::Y - u * u.dot(Vec3::Y)).normalize();
+    Mat3::from_cols(u, up_w, u.cross(up_w)) * Mat3::from_cols(n, up, n.cross(up)).transpose()
 }
 
 /// GPU time to aim for per coarse pass while the view moves.
@@ -151,7 +251,34 @@ impl BlackHole {
             camera_from_values: true,
             ms_per_mray: None,
             last_rays: 0,
+            backdrop: preset.backdrop.map(|(id, count)| Backdrop {
+                run: GpuRun::new(
+                    crate::gpu::find(id).expect("backdrop preset exists"),
+                    count,
+                    1,
+                    None,
+                ),
+                env: None,
+            }),
+            attached: None,
         }
+    }
+
+    /// The simulation behind the hole, if the scene has one.
+    pub fn backdrop(&self) -> Option<&GpuRun> {
+        self.backdrop.as_ref().map(|b| &b.run)
+    }
+
+    /// Restart the backdrop from its initial conditions.
+    pub fn reset(&mut self) {
+        if let Some(b) = &mut self.backdrop {
+            b.run.reset();
+        }
+    }
+
+    fn try_get(&self, key: &str) -> Option<f64> {
+        let i = self.preset.params.iter().position(|s| s.key == key)?;
+        Some(self.values[i])
     }
 
     pub fn values(&self) -> &[f64] {
@@ -270,29 +397,88 @@ impl BlackHole {
             disk_gain: self.get("disk_gain") as f32,
             sky: Sky::ALL[(self.get("sky") as usize).min(2)],
             sky_gain: self.get("sky_gain") as f32,
+            environment: self.backdrop.is_some(),
+            lens: if self.get("lens") >= 0.5 {
+                Lens::ThinLens
+            } else {
+                Lens::Geodesic
+            },
         }
     }
 
-    /// Trace (one refinement pass of) the image and draw a frame.
-    pub(crate) fn frame(&mut self, renderer: &mut Renderer, gpu: &mut Gpu, dt: f32, attach: bool) {
+    /// Trace (one refinement pass of) the image, advance the backdrop by
+    /// a frame's steps (none when `paused`) and draw a frame. Returns the
+    /// backdrop steps encoded.
+    pub(crate) fn frame(
+        &mut self,
+        renderer: &mut Renderer,
+        gpu: &mut Gpu,
+        dt: f32,
+        attach: bool,
+        paused: bool,
+    ) -> u32 {
         self.sync_camera(&mut renderer.camera);
         let view = self.view(&renderer.camera);
+        let distance = self.try_get("backdrop_distance").unwrap_or(60.0) as f32;
+        let gain = self.try_get("backdrop_gain").unwrap_or(1.0) as f32;
         let (w, h) = (gpu.config.width, gpu.config.height);
         let tracer = self
             .tracer
             .get_or_insert_with(|| KerrTracer::new(&gpu.device, w, h));
-        let (_, tw, th) = tracer.image();
-        if attach || (tw, th) != (w, h) {
-            tracer.resize(&gpu.device, w, h);
+        tracer.resize(&gpu.device, w, h);
+
+        let mut rebound = false;
+        if let Some(b) = &mut self.backdrop {
+            let env = b.env.get_or_insert_with(|| {
+                rebound = true;
+                EnvironmentMap::new(&gpu.device, ENVIRONMENT_SIZE)
+            });
+            if b.run.ensure(gpu) || rebound {
+                env.set_particles(&gpu.device, b.run.particle_source());
+                rebound = true;
+            }
+            // Sprites about a texel across; a face spans 90°, so a texel is
+            // several screen pixels and dimmer sprites keep the arcs from
+            // saturating.
+            env.point_size_px = 2.0;
+            env.brightness = 0.3 * render::auto_brightness(b.run.count());
+            env.dark_brightness = renderer.dark_brightness;
+            env.color_mode = b.run.preset.color_mode;
+            env.speed_scale = b.run.preset.speed_scale;
+            env.update(
+                &gpu.queue,
+                backdrop_center(distance),
+                (0.02 * distance, 100.0 * distance),
+            );
+            tracer.environment_size = env.size();
+            renderer.environment_gain = gain;
+        }
+
+        tracer.set_view(&gpu.device, &gpu.queue, view);
+        let key = (tracer.generation(), view.theta.to_bits());
+        if attach || rebound || self.attached != Some(key) {
             let (buffer, width, height) = tracer.image();
+            let environment = match (&self.backdrop, tracer.environment()) {
+                (Some(Backdrop { env: Some(env), .. }), Some(directions)) => {
+                    Some(EnvironmentSource {
+                        directions,
+                        cube: env.cube_view(),
+                        mip_levels: env.mip_levels(),
+                        rotation: backdrop_rotation(view.theta),
+                    })
+                }
+                _ => None,
+            };
             renderer.set_image_source(
                 gpu,
                 Some(ImageSource {
                     buffer,
                     width,
                     height,
+                    environment,
                 }),
             );
+            self.attached = Some(key);
         }
         // Coarse passes while the view moves: as many rays as fit in the
         // time budget (timestamps lag a frame or two; the average smooths
@@ -307,13 +493,38 @@ impl BlackHole {
             None => 150_000.0,
         };
         tracer.moving_stride = ((pixels / rays).sqrt().ceil() as u32).clamp(1, 8);
-        tracer.set_view(&gpu.queue, view);
         let ready = tracer.prepare(&gpu.queue);
         self.last_rays = tracer.pending_rays();
-        renderer.frame(gpu, dt, |encoder, timestamps| {
+
+        let backdrop = self.backdrop.as_mut();
+        let steps = match &backdrop {
+            Some(b) if !paused => b.run.steps_per_frame,
+            _ => 0,
+        };
+        let mut encoded = 0;
+        let mut drawn = None;
+        let submitted = renderer.frame(gpu, dt, |encoder, timestamps| {
+            // Timestamps time the tracer when it runs (they set the coarse
+            // stride), else the backdrop.
+            let (for_run, for_tracer) = if ready {
+                (None, timestamps)
+            } else {
+                (timestamps, None)
+            };
+            if let Some(b) = backdrop {
+                encoded = b.run.encode(encoder, steps, for_run);
+                if let Some(env) = &b.env {
+                    env.encode(encoder);
+                }
+                drawn = Some(b);
+            }
             if ready {
-                tracer.encode(encoder, timestamps);
+                tracer.encode(encoder, for_tracer);
             }
         });
+        if let (true, Some(b)) = (submitted, drawn) {
+            b.run.after_submit();
+        }
+        encoded
     }
 }

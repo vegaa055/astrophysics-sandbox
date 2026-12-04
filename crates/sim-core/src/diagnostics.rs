@@ -10,6 +10,8 @@ pub struct Invariants {
     pub time: f64,
     pub kinetic: f64,
     pub potential: f64,
+    /// Post-Newtonian correction to the energy (0 for Newtonian gravity).
+    pub relativistic: f64,
     pub momentum: DVec3,
     pub angular_momentum: DVec3,
     pub com_pos: DVec3,
@@ -24,6 +26,7 @@ impl Invariants {
             time: sys.time,
             kinetic: sys.kinetic_energy(),
             potential: sys.potential_energy(),
+            relativistic: sys.relativistic_energy(),
             momentum: p.momentum(),
             angular_momentum: p.angular_momentum(),
             com_pos,
@@ -32,7 +35,7 @@ impl Invariants {
     }
 
     pub fn energy(&self) -> f64 {
-        self.kinetic + self.potential
+        self.kinetic + self.potential + self.relativistic
     }
 
     /// Virial ratio 2K/|W| (1 in equilibrium).

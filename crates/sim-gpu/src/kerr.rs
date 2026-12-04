@@ -8,6 +8,11 @@
 //! samples (anti-aliasing) until `max_samples`, after which it idles. The
 //! result is an HDR image (linear rgb sum, sample count per pixel) that the
 //! renderer divides out and feeds through bloom and tone mapping.
+//!
+//! With [`KerrView::environment`] the tracer also records where each
+//! pixel's rays escaped to ([`KerrTracer::environment`]), so a live
+//! environment map (say, an N-body simulation rendered into a cube map)
+//! can be seen through the lens every frame without tracing again.
 
 use bytemuck::{Pod, Zeroable};
 use sim_core::kerr::{self as k, Kerr};
@@ -48,6 +53,17 @@ impl Sky {
     }
 }
 
+/// How rays are bent.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Lens {
+    /// Null geodesics of the Kerr metric.
+    #[default]
+    Geodesic = 0,
+    /// The weak-field point lens: deflection (2M/b)(1 + cos θ), capture
+    /// below b = √27 M, no disk. Exact far from the hole only.
+    ThinLens = 1,
+}
+
 /// Everything that determines the image.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct KerrView {
@@ -66,6 +82,9 @@ pub struct KerrView {
     pub disk_gain: f32,
     pub sky: Sky,
     pub sky_gain: f32,
+    /// Record escape directions for an environment map.
+    pub environment: bool,
+    pub lens: Lens,
 }
 
 impl Default for KerrView {
@@ -81,6 +100,8 @@ impl Default for KerrView {
             disk_gain: 1.0,
             sky: Sky::Stars,
             sky_gain: 1.0,
+            environment: false,
+            lens: Lens::Geodesic,
         }
     }
 }
@@ -144,7 +165,10 @@ struct Uniform {
     initial_step: f32,
     r_stop: f32,
     pixel_angle: f32,
-    _pad: [u32; 2],
+    env: u32,
+    lens: u32,
+    env_texel: f32,
+    _pad: [u32; 3],
 }
 
 /// Kinds of [`GpuHit`], as in kerr.wgsl.
@@ -168,7 +192,11 @@ pub struct KerrTracer {
     accum: wgpu::Buffer,
     lut: wgpu::Buffer,
     hits: wgpu::Buffer,
+    /// Escape directions per pixel (a 16-byte stub without an environment).
+    dirs: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
+    /// Bumped whenever the image buffers are reallocated.
+    generation: u64,
     width: u32,
     height: u32,
     debug: bool,
@@ -187,6 +215,8 @@ pub struct KerrTracer {
     pub max_samples: u32,
     /// Pixels per side of the block one ray covers right after a change.
     pub moving_stride: u32,
+    /// Face size of the environment cube map, for choosing its mip levels.
+    pub environment_size: u32,
 }
 
 impl KerrTracer {
@@ -224,14 +254,17 @@ impl KerrTracer {
         });
         let (width, height) = (width.max(1), height.max(1));
         let (accum, hits) = Self::images(device, width, height, debug);
-        let bind_group = Self::bind(device, &pipeline, &uniform, &accum, &lut, &hits);
+        let dirs = Self::dirs_buffer(device, 1);
+        let bind_group = Self::bind(device, &pipeline, &uniform, [&accum, &lut, &hits, &dirs]);
         Self {
             pipeline,
             uniform,
             accum,
             lut,
             hits,
+            dirs,
             bind_group,
+            generation: 0,
             width,
             height,
             debug,
@@ -243,7 +276,44 @@ impl KerrTracer {
             settings: TracerSettings::default(),
             max_samples: 64,
             moving_stride: 4,
+            environment_size: 512,
         }
+    }
+
+    fn dirs_buffer(device: &wgpu::Device, pixels: u64) -> wgpu::Buffer {
+        device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("kerr escape directions"),
+            size: pixels * 16,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        })
+    }
+
+    fn has_environment(&self) -> bool {
+        self.view.is_some_and(|v| v.environment)
+    }
+
+    /// (Re)allocate the direction buffer to match the image and the view.
+    fn sync_dirs(&mut self, device: &wgpu::Device) {
+        let pixels = if self.has_environment() {
+            self.width as u64 * self.height as u64
+        } else {
+            1
+        };
+        if self.dirs.size() != pixels * 16 {
+            self.dirs = Self::dirs_buffer(device, pixels);
+            self.rebind(device);
+        }
+    }
+
+    fn rebind(&mut self, device: &wgpu::Device) {
+        self.bind_group = Self::bind(
+            device,
+            &self.pipeline,
+            &self.uniform,
+            [&self.accum, &self.lut, &self.hits, &self.dirs],
+        );
+        self.generation += 1;
     }
 
     fn images(
@@ -269,11 +339,9 @@ impl KerrTracer {
         device: &wgpu::Device,
         pipeline: &wgpu::ComputePipeline,
         uniform: &wgpu::Buffer,
-        accum: &wgpu::Buffer,
-        lut: &wgpu::Buffer,
-        hits: &wgpu::Buffer,
+        [accum, lut, hits, dirs]: [&wgpu::Buffer; 4],
     ) -> wgpu::BindGroup {
-        let entries: Vec<_> = [uniform, accum, lut, hits]
+        let entries: Vec<_> = [uniform, accum, lut, hits, dirs]
             .iter()
             .enumerate()
             .map(|(i, b)| wgpu::BindGroupEntry {
@@ -296,23 +364,20 @@ impl KerrTracer {
         }
         (self.width, self.height) = (width, height);
         (self.accum, self.hits) = Self::images(device, width, height, self.debug);
-        self.bind_group = Self::bind(
-            device,
-            &self.pipeline,
-            &self.uniform,
-            &self.accum,
-            &self.lut,
-            &self.hits,
-        );
+        if self.has_environment() {
+            self.dirs = Self::dirs_buffer(device, width as u64 * height as u64);
+        }
+        self.rebind(device);
         self.restart();
     }
 
     /// Set what to draw; restarts refinement if anything changed.
-    pub fn set_view(&mut self, queue: &wgpu::Queue, view: KerrView) {
+    pub fn set_view(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, view: KerrView) {
         if self.view == Some(view) {
             return;
         }
         self.view = Some(view);
+        self.sync_dirs(device);
         self.restart();
         let key = (view.spin, view.disk_outer.unwrap_or(0.0));
         if self.profile_for != Some(key) {
@@ -335,6 +400,20 @@ impl KerrTracer {
     /// holding (rgb sum, sample count).
     pub fn image(&self) -> (&wgpu::Buffer, u32, u32) {
         (&self.accum, self.width, self.height)
+    }
+
+    /// With an environment: per pixel (Σ escape direction, 4096 · escaped
+    /// samples + Σ cube map mip level), directions in the hole's frame (z
+    /// along the spin), row-major like [`image`](Self::image).
+    pub fn environment(&self) -> Option<&wgpu::Buffer> {
+        self.has_environment().then_some(&self.dirs)
+    }
+
+    /// Changes whenever the buffers of [`image`](Self::image) and
+    /// [`environment`](Self::environment) are reallocated (so bind groups
+    /// that use them must be rebuilt).
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     /// The next pass, as (stride, accumulate, sample), or None when done.
@@ -449,7 +528,10 @@ impl KerrTracer {
             initial_step: self.settings.initial_step,
             r_stop: kerr.horizon() as f32 + HORIZON_EPS,
             pixel_angle: 2.0 * tan_half / self.height as f32,
-            _pad: [0; 2],
+            env: view.environment as u32,
+            lens: view.lens as u32,
+            env_texel: 2.0 / self.environment_size.max(1) as f32,
+            _pad: [0; 3],
         }
     }
 
@@ -468,7 +550,7 @@ impl KerrTracer {
             "trace_hits_blocking needs KerrTracer::with_hits"
         );
         self.view = None;
-        self.set_view(queue, view);
+        self.set_view(device, queue, view);
         let u = self.uniform(&view, 1, false, 0);
         queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&u));
         let size = self.width as u64 * self.height as u64 * 16;

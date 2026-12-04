@@ -1,8 +1,11 @@
-//! Multi-star scenarios with sensible integrator settings. All use G = 1.
+//! Multi-star scenarios with sensible integrator settings. All use G = 1
+//! except the S-stars, which use astronomical units, years and solar
+//! masses.
 
 use glam::DVec3;
 
 use crate::integrators::IntegratorKind;
+use crate::pn::Relativity;
 use crate::{Particles, Simulation, System, ic, kepler};
 
 #[derive(Clone, Copy, Debug)]
@@ -19,14 +22,29 @@ pub struct Preset {
     pub speed: f64,
     /// Suggested camera distance.
     pub view_distance: f64,
+    /// Suggested camera pitch, radians: 0 looks straight at the xy plane
+    /// (face-on), π/2 along it.
+    pub view_pitch: f64,
     /// A hierarchical triple to report on: inner pair and outer body.
     pub watch: Option<((usize, usize), usize)>,
+    /// Post-Newtonian terms the scenario starts with (None: Newtonian
+    /// only, and no relativity controls).
+    pub relativity: Option<Relativity>,
+    /// A pair whose apsidal precession is measured.
+    pub apsides: Option<(usize, usize)>,
+    /// Unit of simulation time, for display ("" for N-body units).
+    pub time_unit: &'static str,
+    /// Names of the bodies, when they have any.
+    pub names: &'static [&'static str],
     build: fn() -> System,
 }
 
 impl Preset {
+    /// The initial conditions, with the preset's post-Newtonian terms.
     pub fn system(&self) -> System {
-        (self.build)()
+        let mut sys = (self.build)();
+        sys.relativity = self.relativity;
+        sys
     }
 
     /// The default parameter for integrator `kind`: η if adaptive, else dt.
@@ -39,11 +57,13 @@ impl Preset {
     }
 
     pub fn simulation(&self) -> Simulation {
-        Simulation::new(
+        let mut sim = Simulation::new(
             self.system(),
             self.integrator,
             self.param_for(self.integrator),
-        )
+        );
+        sim.track_apsides(self.apsides);
+        sim
     }
 }
 
@@ -59,7 +79,12 @@ pub const PRESETS: &[Preset] = &[
         eta: 0.01,
         speed: 2.0,
         view_distance: 4.0,
+        view_pitch: 0.3,
         watch: None,
+        relativity: None,
+        apsides: None,
+        time_unit: "",
+        names: &[],
         build: || System::new(kepler::binary(0.7, 0.3, 1.0, 0.6, 1.0)),
     },
     Preset {
@@ -73,7 +98,12 @@ pub const PRESETS: &[Preset] = &[
         eta: 0.01,
         speed: 2.0,
         view_distance: 3.0,
+        view_pitch: 0.3,
         watch: None,
+        relativity: None,
+        apsides: None,
+        time_unit: "",
+        names: &[],
         build: || System::new(figure_eight()),
     },
     Preset {
@@ -88,7 +118,12 @@ pub const PRESETS: &[Preset] = &[
         eta: 0.005,
         speed: 4.0,
         view_distance: 14.0,
+        view_pitch: 0.3,
         watch: None,
+        relativity: None,
+        apsides: None,
+        time_unit: "",
+        names: &[],
         build: || System::new(pythagorean()),
     },
     Preset {
@@ -102,7 +137,12 @@ pub const PRESETS: &[Preset] = &[
         eta: 0.01,
         speed: 15.0,
         view_distance: 22.0,
+        view_pitch: 0.3,
         watch: Some(((0, 1), 2)),
+        relativity: None,
+        apsides: None,
+        time_unit: "",
+        names: &[],
         build: || {
             System::new(kepler::hierarchical_triple(
                 (0.5, 0.4, 0.3),
@@ -127,7 +167,12 @@ pub const PRESETS: &[Preset] = &[
         eta: 0.01,
         speed: 40.0,
         view_distance: 16.0,
+        view_pitch: 0.3,
         watch: Some(((0, 1), 2)),
+        relativity: None,
+        apsides: None,
+        time_unit: "",
+        names: &[],
         build: || System::new(kozai()),
     },
     Preset {
@@ -143,7 +188,12 @@ pub const PRESETS: &[Preset] = &[
         eta: 0.01,
         speed: 15.0,
         view_distance: 14.0,
+        view_pitch: 0.3,
         watch: None,
+        relativity: None,
+        apsides: None,
+        time_unit: "",
+        names: &[],
         build: || System::new(circumbinary()),
     },
     Preset {
@@ -159,10 +209,102 @@ pub const PRESETS: &[Preset] = &[
         eta: 0.005,
         speed: 1.0,
         view_distance: 6.0,
+        view_pitch: 0.3,
         watch: None,
+        relativity: None,
+        apsides: None,
+        time_unit: "",
+        names: &[],
         build: || System::new(small_cluster(12, 7)).with_softening(2e-3),
     },
+    Preset {
+        id: "s-stars",
+        label: "S-stars around Sgr A*",
+        description: "The stars closest to the black hole at the centre of the Milky Way                       (4.26 million solar masses), on their measured orbits, seen as from                       Earth. Units: AU, years, solar masses. With 1PN gravity S2 (16-year                       orbit, pericenter 120 AU at 7700 km/s) advances its pericenter by                       12.1′ per orbit, as GRAVITY measured in 2020; S14 and S12 swing                       closer still. Slow down light (c ×) to make the rosettes visible.",
+        integrator: IntegratorKind::Hermite,
+        dt: 1e-3,
+        eta: 0.01,
+        speed: 4.0,
+        view_distance: 4500.0,
+        view_pitch: 0.0,
+        watch: None,
+        relativity: Some(Relativity::pn1(C_AU_PER_YEAR)),
+        apsides: Some((0, 1)),
+        time_unit: "yr",
+        names: S_STAR_NAMES,
+        build: || System::new(s_stars(2000.0)).with_g(G_ASTRO),
+    },
+    Preset {
+        id: "bbh",
+        label: "Black hole binary inspiral",
+        description: "Two black holes (masses 0.6 and 0.4) on an eccentric orbit, with                       the speed of light lowered to c = 7 so relativity acts within a few                       dozen orbits. 1PN gravity swings the orbit into a rosette; 2.5PN                       radiation reaction drains energy into gravitational waves, so the                       orbit circularises and shrinks ever faster until the holes merge                       within 6 G M/c² (the post-Newtonian series fails there). The energy                       plot shows what the waves carry away.",
+        integrator: IntegratorKind::Hermite,
+        dt: 1e-3,
+        eta: 0.01,
+        speed: 6.0,
+        view_distance: 4.5,
+        view_pitch: 0.3,
+        watch: None,
+        relativity: Some(Relativity::inspiral(BBH_C)),
+        apsides: Some((0, 1)),
+        time_unit: "",
+        names: &["black hole 1", "black hole 2"],
+        build: || System::new(kepler::binary(0.6, 0.4, 1.0, 0.6, 1.0)),
+    },
 ];
+
+/// Speed of light in the black hole binary scenario (G = M = 1).
+pub const BBH_C: f64 = 7.0;
+
+/// G in AU³ / (M☉ yr²).
+pub const G_ASTRO: f64 = 4.0 * std::f64::consts::PI * std::f64::consts::PI;
+/// Speed of light in AU per (Julian) year.
+pub const C_AU_PER_YEAR: f64 = 63_241.077;
+/// Mass of Sgr A* (GRAVITY Collaboration 2020), M☉.
+pub const SGR_A_MASS: f64 = 4.261e6;
+/// AU per arcsecond at the distance of the Galactic Centre, R₀ = 8246.7 pc.
+pub const AU_PER_ARCSEC: f64 = 8246.7;
+
+/// An S-star's orbit: semi-major axis (arcsec), e, inclination, ascending
+/// node and argument of pericenter (degrees), pericenter epoch (year),
+/// and an assumed mass (M☉).
+struct SStar(f64, f64, f64, f64, f64, f64, f64);
+
+/// S2 from GRAVITY Collaboration (2020, A&A 636, L5); the others
+/// approximately from Gillessen et al. (2017, ApJ 837, 30).
+const S_STARS: [SStar; 8] = [
+    SStar(0.125058, 0.884649, 134.567, 228.171, 66.263, 2018.379, 13.6),
+    SStar(0.595, 0.556, 119.14, 342.04, 122.30, 2001.80, 10.0),
+    SStar(0.4047, 0.8031, 74.37, 315.43, 346.70, 1983.64, 10.0),
+    SStar(0.2987, 0.8883, 33.56, 230.10, 317.90, 1995.59, 10.0),
+    SStar(0.2641, 0.4250, 24.70, 74.50, 245.20, 2004.86, 10.0),
+    SStar(0.2863, 0.9761, 100.59, 226.38, 334.59, 2000.12, 10.0),
+    SStar(0.1416, 0.8201, 171.10, 101.06, 17.99, 2003.19, 10.0),
+    SStar(0.1078, 0.7209, 150.10, 325.50, 331.50, 2009.31, 10.0),
+];
+
+const S_STAR_NAMES: &[&str] = &[
+    "Sgr A*", "S2", "S1", "S8", "S12", "S13", "S14", "S38", "S55",
+];
+
+/// Sgr A* and the S-stars at `epoch` (years), in the black hole's frame
+/// with z along the line of sight (so the xy plane is the sky), in AU,
+/// AU/yr and M☉. The hole is body 0, S2 body 1.
+pub fn s_stars(epoch: f64) -> Particles {
+    let mut p = Particles::with_capacity(S_STARS.len() + 1);
+    p.push(SGR_A_MASS, DVec3::ZERO, DVec3::ZERO);
+    for &SStar(a, e, i, node, peri, tp, m) in &S_STARS {
+        let a = a * AU_PER_ARCSEC;
+        let mu = G_ASTRO * (SGR_A_MASS + m);
+        let period = kepler::period(a, mu);
+        let mean_anomaly = std::f64::consts::TAU * (epoch - tp) / period;
+        let angles = (i.to_radians(), node.to_radians(), peri.to_radians());
+        let (x, v) = kepler::state_from_elements(mu, a, e, angles, mean_anomaly);
+        p.push(m, x, v);
+    }
+    p.to_com_frame();
+    p
+}
 
 pub fn find(id: &str) -> Option<&'static Preset> {
     PRESETS.iter().find(|p| p.id == id)

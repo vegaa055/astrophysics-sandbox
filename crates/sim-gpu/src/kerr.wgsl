@@ -6,6 +6,18 @@
 //
 // Output: linear HDR colour accumulated per pixel (rgb sum, sample count),
 // and optionally a per-pixel hit record for validation against the CPU.
+//
+// With an environment (env != 0) each pixel also accumulates where its rays
+// escaped to, so the renderer can look a live environment map up through
+// the lens every frame: dirs = (Σ escape direction, ENV_COUNT · escaped
+// samples + Σ mip level). The mip level comes from the pixel's footprint
+// on the sky against the cube map's texel size.
+//
+// lens = 1 replaces the geodesics with the weak-field point lens: a
+// straight ray from the camera with impact parameter b = r sin θ is bent by
+// α = (2M/b)(1 + cos θ) towards the hole (4M/b for a distant observer), and
+// captured if b < √27 M. It is exact far from the hole and wrong near the
+// photon ring, which is the point of comparing it with the geodesics.
 
 struct Params {
     a: f32,
@@ -42,8 +54,15 @@ struct Params {
     r_stop: f32,
     // Angular size of a pixel, for star sizes.
     pixel_angle: f32,
+    // Record escape directions for an environment map.
+    env: u32,
+    // 0 geodesics, 1 weak-field thin lens.
+    lens: u32,
+    // Angular size of a texel at the centre of a cube face (2 / face size).
+    env_texel: f32,
     _pad0: u32,
     _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> P: Params;
@@ -53,6 +72,11 @@ struct Params {
 // luminance) over log₂ T from LOG_T0 to LOG_T1.
 @group(0) @binding(2) var<storage, read> lut: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> hits: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read_write> dirs: array<vec4<f32>>;
+
+// Escaped samples are counted in steps of ENV_COUNT in dirs.w, below which
+// the sum of mip levels (at most 64 samples × 16 levels) fits.
+const ENV_COUNT: f32 = 4096.0;
 
 const T_PROFILE: u32 = 512u;
 const COLORS: u32 = 256u;
@@ -221,6 +245,32 @@ fn sky_direction(y: Y, k: Y, h: f32) -> vec3<f32> {
     return normalize(v * sign(h));
 }
 
+// The weak-field point lens (see the top of the file) for the photon with
+// local direction m.
+fn thin_lens(m: vec3<f32>) -> Hit {
+    let st = sin(P.theta_obs);
+    let ct = cos(P.theta_obs);
+    let sp = sin(P.phi_obs);
+    let cp = cos(P.phi_obs);
+    let e_r = vec3<f32>(st * cp, st * sp, ct);
+    let e_th = vec3<f32>(ct * cp, ct * sp, -st);
+    let e_ph = vec3<f32>(-sp, cp, 0.0);
+    let n = -(m.x * e_r + m.y * e_th + m.z * e_ph);
+    let towards = -e_r;
+    let c = dot(n, towards);
+    let s = sqrt(max(1.0 - c * c, 0.0));
+    let b = P.r_obs * s;
+    if c > 0.0 && b < 5.196152 {
+        return Hit(HIT_HORIZON, vec3<f32>(0.0));
+    }
+    if s < 1e-6 {
+        return Hit(HIT_ESCAPE, n);
+    }
+    let alpha = 2.0 / b * (1.0 + c);
+    let t = (towards - c * n) / s;
+    return Hit(HIT_ESCAPE, cos(alpha) * n + sin(alpha) * t);
+}
+
 // Trace the photon arriving at pixel position (px, py) from the top left.
 fn trace(px: f32, py: f32) -> Hit {
     let a = P.a;
@@ -230,6 +280,9 @@ fn trace(px: f32, py: f32) -> Hit {
     let yy = (1.0 - 2.0 * py / f32(P.height)) * P.tan_half;
     let kn = sqrt(1.0 + x * x + yy * yy);
     let m = vec3<f32>(1.0, yy, -x) / kn;
+    if P.lens == 1u {
+        return thin_lens(m);
+    }
 
     // ZAMO tetrad at the camera; normalise to E = 1.
     let r = P.r_obs;
@@ -517,20 +570,31 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(local_invocation
     }
     let pix = y0 * P.width + x0;
     var col = vec3<f32>(0.0);
+    var env = vec4<f32>(0.0);
     if hit.kind == HIT_DISK {
         col = disk_color(hit.data.x, hit.data.y, hit.data.z);
     } else if hit.kind == HIT_ESCAPE {
-        col = sky(hit.data, footprint(hit.data, lid.x, lid.y));
+        let f = footprint(hit.data, lid.x, lid.y);
+        col = sky(hit.data, f);
+        let area = length(cross(f.jx, f.jy));
+        let lod = 0.5 * log2(max(area, 1e-30) / (P.env_texel * P.env_texel));
+        env = vec4<f32>(hit.data, ENV_COUNT + clamp(lod, 0.0, 15.0));
     }
     if P.debug != 0u {
         hits[pix] = vec4<f32>(hit.kind, hit.data);
     }
     if P.accumulate != 0u {
         accum[pix] += vec4<f32>(col, 1.0);
+        if P.env != 0u {
+            dirs[pix] += env;
+        }
     } else {
         for (var y = y0; y < y1; y++) {
             for (var x = x0; x < x1; x++) {
                 accum[y * P.width + x] = vec4<f32>(col, 1.0);
+                if P.env != 0u {
+                    dirs[y * P.width + x] = env;
+                }
             }
         }
     }

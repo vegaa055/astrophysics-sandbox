@@ -1,6 +1,7 @@
 use crate::System;
 use crate::diagnostics::{Drift, Invariants};
 use crate::integrators::{Integrator, IntegratorKind};
+use crate::pn::{ApsisTracker, Relativity};
 
 /// A system being integrated, with its starting state kept for resets and
 /// as the baseline for conservation diagnostics.
@@ -12,6 +13,23 @@ pub struct Simulation {
     base: Invariants,
     steps: u64,
     last_dt: f64,
+    /// The pair whose apsides [`apsides`](Self::apsides) tracks.
+    apsis_pair: Option<(usize, usize)>,
+    apsides: Option<ApsisTracker>,
+    /// False once a merger has shifted body indices: the tracker keeps what
+    /// it measured but stops.
+    apsides_live: bool,
+    merges: Vec<Merge>,
+}
+
+/// Two bodies merged by [`System::merge_close_pairs`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Merge {
+    pub time: f64,
+    /// Index of the merged body (the lower of the two).
+    pub kept: usize,
+    /// Index of the body removed (the higher), as it was before the merge.
+    pub removed: usize,
 }
 
 /// Result of [`Simulation::advance`].
@@ -34,13 +52,54 @@ impl Simulation {
             base,
             steps: 0,
             last_dt: 0.0,
+            apsis_pair: None,
+            apsides: None,
+            apsides_live: true,
+            merges: Vec::new(),
         }
     }
 
     pub fn step(&mut self) -> f64 {
         self.last_dt = self.integrator.step(&mut self.system);
         self.steps += 1;
+        if let Some((kept, removed)) = self.system.merge_close_pairs() {
+            self.integrator.invalidate();
+            self.merges.push(Merge {
+                time: self.system.time,
+                kept,
+                removed,
+            });
+            // Indices shift past the removed body: stop measuring.
+            self.apsides_live = false;
+        }
+        if let Some(t) = self.apsides.as_mut().filter(|_| self.apsides_live) {
+            t.update(&self.system);
+        }
         self.last_dt
+    }
+
+    /// Measure the apsidal precession of bodies `pair` from now on (and
+    /// after every reset).
+    pub fn track_apsides(&mut self, pair: Option<(usize, usize)>) {
+        self.apsis_pair = pair;
+        self.apsides = pair.map(ApsisTracker::new);
+    }
+
+    /// The apsidal precession measured so far, if tracking.
+    pub fn apsides(&self) -> Option<&ApsisTracker> {
+        self.apsides.as_ref()
+    }
+
+    /// Pairs merged since the start of the run.
+    pub fn merges(&self) -> &[Merge] {
+        &self.merges
+    }
+
+    /// Change the post-Newtonian terms and restart from the initial state.
+    pub fn set_relativity(&mut self, rel: Option<Relativity>) {
+        self.initial.relativity = rel;
+        self.base = Invariants::measure(&self.initial);
+        self.reset();
     }
 
     /// Integrate until simulation time has advanced by `duration`, taking at
@@ -49,6 +108,21 @@ impl Simulation {
         let target = self.system.time + duration;
         // Tolerance so rounding in the accumulated time doesn't add a step.
         let tol = 1e-12 * target.abs().max(1.0);
+        if self.system.len() < 2 && self.system.time < target {
+            // Nothing interacts (say, after a merger): drift exactly. An
+            // adaptive step would grow without bound, and overshoot.
+            let dt = target - self.system.time;
+            let p = &mut self.system.particles;
+            for (x, v) in p.pos.iter_mut().zip(&p.vel) {
+                *x += dt * *v;
+            }
+            self.system.time = target;
+            self.integrator.invalidate();
+            return Advance {
+                steps: 0,
+                capped: false,
+            };
+        }
         let mut steps = 0;
         while self.system.time < target - tol {
             if steps == max_steps {
@@ -72,6 +146,9 @@ impl Simulation {
         self.integrator = self.kind().build(self.param);
         self.steps = 0;
         self.last_dt = 0.0;
+        self.apsides = self.apsis_pair.map(ApsisTracker::new);
+        self.apsides_live = true;
+        self.merges.clear();
     }
 
     /// Switch integrator (or its parameter) and restart from the initial state,

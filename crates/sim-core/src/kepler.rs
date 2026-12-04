@@ -79,6 +79,39 @@ pub fn period(a: f64, mu: f64) -> f64 {
     std::f64::consts::TAU * (a * a * a / mu).sqrt()
 }
 
+/// Relative position and velocity on a Kepler orbit with μ = G(m₁ + m₂),
+/// semi-major axis `a`, eccentricity `e` < 1 and mean anomaly `mean_anomaly`,
+/// oriented by the inclination, longitude of the ascending node and argument
+/// of pericenter (radians): r = R_z(Ω) R_x(i) R_z(ω) r_perifocal.
+pub fn state_from_elements(
+    mu: f64,
+    a: f64,
+    e: f64,
+    (inclination, node, periapsis): (f64, f64, f64),
+    mean_anomaly: f64,
+) -> (DVec3, DVec3) {
+    let m = mean_anomaly.rem_euclid(std::f64::consts::TAU);
+    // Kepler's equation E − e sin E = M by Newton's method.
+    let mut ea = if e > 0.8 { std::f64::consts::PI } else { m };
+    for _ in 0..50 {
+        let f = ea - e * ea.sin() - m;
+        let step = f / (1.0 - e * ea.cos());
+        ea -= step;
+        if step.abs() < 1e-15 {
+            break;
+        }
+    }
+    let (s, c) = ea.sin_cos();
+    let b = a * (1.0 - e * e).sqrt();
+    let edot = (mu / (a * a * a)).sqrt() / (1.0 - e * c);
+    let r = DVec3::new(a * (c - e), b * s, 0.0);
+    let v = DVec3::new(-a * s * edot, b * c * edot, 0.0);
+    let rot = DQuat::from_rotation_z(node)
+        * DQuat::from_rotation_x(inclination)
+        * DQuat::from_rotation_z(periapsis);
+    (rot * r, rot * v)
+}
+
 /// A binary in its center-of-mass frame, starting at apocenter, orbiting
 /// counter-clockwise in the xy plane.
 pub fn binary(m1: f64, m2: f64, a: f64, e: f64, g: f64) -> Particles {
@@ -117,6 +150,24 @@ pub fn hierarchical_triple(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_from_elements_has_the_requested_orbit() {
+        let (mu, a, e) = (3.0, 2.0, 0.9);
+        let angles = (0.7, 1.9, -2.4);
+        for m in [0.0, 0.3, 3.0, 6.0] {
+            let (r, v) = state_from_elements(mu, a, e, angles, m);
+            let el = Elements::from_state(r, v, mu);
+            assert!(
+                (el.a - a).abs() < 1e-11 && (el.e - e).abs() < 1e-11,
+                "{el:?}"
+            );
+            assert!((el.inclination - 0.7).abs() < 1e-12);
+        }
+        // Mean anomaly 0 is the pericenter, along R(Ω, i, ω) x̂.
+        let (r, _) = state_from_elements(mu, a, e, angles, 0.0);
+        assert!((r.length() - a * (1.0 - e)).abs() < 1e-12);
+    }
 
     #[test]
     fn binary_round_trips_through_elements() {

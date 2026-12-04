@@ -2,7 +2,7 @@
 //! `sim_core::kerr`, pixel by pixel. Skips when no GPU adapter is available.
 
 use sim_core::kerr::{Hit, Kerr, Observer, Screen, TraceSettings};
-use sim_gpu::{GpuHit, KerrTracer, KerrView, Sky};
+use sim_gpu::{GpuHit, KerrTracer, KerrView, Lens, Sky};
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -143,5 +143,85 @@ fn gpu_tracer_matches_the_f64_reference() {
         },
     ] {
         compare(&device, &queue, view);
+    }
+}
+
+/// Far from the hole the thin-lens deflection α = (2M/b)(1 + cos θ) is the
+/// first post-Minkowskian term of the geodesics; what it leaves out
+/// (15πM²/4b², and the spin's frame dragging ~4aM/b²) falls off as 1/b².
+#[test]
+fn thin_lens_matches_geodesics_far_from_the_hole() {
+    let Some((device, queue)) = device() else {
+        eprintln!("no GPU adapter available; skipping");
+        return;
+    };
+    let (w, h) = (96u32, 64u32);
+    let mut tracer = KerrTracer::with_hits(&device, w, h);
+    for spin in [0.0f32, 0.9] {
+        let view = KerrView {
+            spin,
+            r: 200.0,
+            theta: 1.2,
+            fov_y: 0.6,
+            disk_outer: None,
+            sky: Sky::Stars,
+            ..KerrView::default()
+        };
+        let exact = tracer.trace_hits_blocking(&device, &queue, view);
+        let thin = tracer.trace_hits_blocking(
+            &device,
+            &queue,
+            KerrView {
+                lens: Lens::ThinLens,
+                ..view
+            },
+        );
+        let tan_half = (0.5 * view.fov_y).tan();
+        let (mut worst, mut far_worst, mut mismatched) = (0.0f32, 0.0f32, 0);
+        for j in 0..h {
+            for i in 0..w {
+                let x = (2.0 * (i as f32 + 0.5) / w as f32 - 1.0) * tan_half * w as f32 / h as f32;
+                let y = (1.0 - 2.0 * (j as f32 + 0.5) / h as f32) * tan_half;
+                let tan_psi = (x * x + y * y).sqrt();
+                let b = view.r * tan_psi / (1.0 + tan_psi * tan_psi).sqrt();
+                let k = (j * w + i) as usize;
+                match (exact[k], thin[k]) {
+                    (GpuHit::Escape(a), GpuHit::Escape(c)) => {
+                        let v = |d: [f32; 3]| {
+                            sim_core::DVec3::new(d[0] as f64, d[1] as f64, d[2] as f64)
+                        };
+                        let err = v(a).angle_between(v(c)) as f32;
+                        if b > 20.0 {
+                            // Normalised by the size of the neglected terms.
+                            worst = worst.max(err * b * b);
+                            far_worst = far_worst.max(err);
+                        }
+                    }
+                    (GpuHit::Horizon, GpuHit::Horizon) => {}
+                    // Only rays grazing the shadow may disagree: the thin
+                    // lens has the round shadow of radius √27 M, the Kerr
+                    // shadow is shifted by up to ~2a and flattened.
+                    _ => {
+                        assert!(
+                            (b - 27f32.sqrt()).abs() < 1.0 + 2.5 * spin,
+                            "a = {spin}: pixel ({i}, {j}) at b = {b} differs: {:?} vs {:?}",
+                            exact[k],
+                            thin[k]
+                        );
+                        mismatched += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "a = {spin}: thin lens error · b² ≤ {worst:.2} M² for b > 20 M (≤ {far_worst:.1e} rad), {mismatched} pixels on the shadow edge differ"
+        );
+        // Bounded error · b² is the 1/b² fall-off; its size is that of the
+        // neglected terms (with room for the observer's finite distance).
+        let neglected = 15.0 * std::f32::consts::PI / 4.0 + 4.0 * spin;
+        assert!(
+            worst < 1.4 * neglected,
+            "thin lens error · b² = {worst} M², neglected terms ~{neglected} M²"
+        );
     }
 }

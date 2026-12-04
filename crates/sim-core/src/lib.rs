@@ -8,6 +8,7 @@
 //! * [`integrators`]: leapfrog, velocity Verlet, RK4, Yoshida 4, Hermite 4.
 //! * [`Simulation`]: a system, an integrator and conservation diagnostics.
 //! * [`presets`]: multi-star scenarios (figure-eight, Pythagorean, …).
+//! * [`pn`]: post-Newtonian corrections (1PN EIH, 2.5PN radiation reaction).
 //! * [`kerr`]: Kerr black holes and the reference null-geodesic tracer.
 
 pub mod diagnostics;
@@ -15,6 +16,7 @@ pub mod ic;
 pub mod integrators;
 pub mod kepler;
 pub mod kerr;
+pub mod pn;
 pub mod presets;
 pub mod rng;
 mod sim;
@@ -22,7 +24,7 @@ mod system;
 
 pub use glam::DVec3;
 pub use integrators::{Integrator, IntegratorKind};
-pub use sim::Simulation;
+pub use sim::{Merge, Simulation};
 pub use system::System;
 
 /// A set of particles in structure-of-arrays layout.
@@ -53,6 +55,13 @@ impl Particles {
         for i in 0..other.len() {
             self.push(other.mass[i], other.pos[i] + dx, other.vel[i] + dv);
         }
+    }
+
+    /// Remove particle `i`, keeping the others in order.
+    pub fn remove(&mut self, i: usize) {
+        self.mass.remove(i);
+        self.pos.remove(i);
+        self.vel.remove(i);
     }
 
     pub fn len(&self) -> usize {

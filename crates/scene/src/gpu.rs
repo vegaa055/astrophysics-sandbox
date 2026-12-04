@@ -11,7 +11,7 @@ use sim_core::ic::disk::ExponentialDisk;
 use sim_core::ic::galaxy::{self, Galaxies, GalaxyModel, Orbit, Population, Restricted, Spin};
 use sim_core::ic::spherical::{self, Hernquist};
 use sim_core::{Particles, ic};
-use sim_gpu::{Energies, GpuNBody, MAX_TREE_PARTICLES, NBodyParams, Solver};
+use sim_gpu::{CentralMass, Energies, GpuNBody, MAX_TREE_PARTICLES, NBodyParams, Solver};
 
 /// An adjustable scene parameter: an initial condition of a GPU scene
 /// (changing one rebuilds the initial conditions and restarts the run) or
@@ -113,6 +113,8 @@ pub struct Built {
     pub tags: Option<Vec<f32>>,
     /// Particles the camera can follow, with labels.
     pub tracked: Vec<(&'static str, usize)>,
+    /// A fixed black hole at the origin, if any.
+    pub central: CentralMass,
 }
 
 impl Built {
@@ -121,9 +123,14 @@ impl Built {
             particles,
             tags: None,
             tracked: Vec::new(),
+            central: CentralMass::default(),
         }
     }
 }
+
+/// Colour tag of black holes (drawn as larger violet-white sprites; a
+/// massless one marks a fixed central mass and stays put).
+pub const BLACK_HOLE_TAG: f32 = 2.0;
 
 /// A large-N scene: initial conditions plus integration defaults.
 pub struct GpuPreset {
@@ -266,7 +273,7 @@ pub static GPU_PRESETS: &[GpuPreset] = &[
             Built {
                 particles: p,
                 tags: Some(tags),
-                tracked: Vec::new(),
+                ..Built::plain(Particles::default())
             }
         },
     },
@@ -373,6 +380,86 @@ pub static GPU_PRESETS: &[GpuPreset] = &[
         restricted: false,
         build: build_merger,
     },
+    GpuPreset {
+        id: "smbh-merger",
+        label: "Merger with black holes",
+        description: "The galaxy merger with a supermassive black hole (violet-white) at \
+                      the heart of each galaxy. As the galaxies merge, dynamical friction \
+                      (the wake of stars each hole drags behind it) drains the holes' \
+                      orbital energy and they sink to the centre of the remnant and pair \
+                      up as a binary. Here they stall at about the softening length, where \
+                      the simulation can no longer resolve them; real binaries keep \
+                      shrinking by slinging stars out until gravitational waves take over \
+                      (see the black hole binary inspiral). Follow either hole from the \
+                      menu; their separation is shown below.",
+        counts: COUNTS,
+        dt: 0.015,
+        softening: 0.05,
+        steps_per_frame: 2,
+        view_distance: 40.0,
+        color_mode: ColorMode::Tag,
+        speed_scale: 1.0,
+        params: SMBH_PARAMS,
+        restricted: false,
+        build: build_smbh_merger,
+    },
+    GpuPreset {
+        id: "tde",
+        label: "Tidal disruption of a star",
+        description: "A star (a self-gravitating ball of particles, mass and radius 1) on a \
+                      parabolic orbit past a black hole 1000 times heavier. Inside the tidal \
+                      radius r_t = R (M_bh/M)^⅓ the hole's tide beats the star's gravity: it \
+                      is torn into a long stream. The half nearer the hole at pericenter \
+                      (orange) is left bound and falls back; the far half (blue) escapes. \
+                      With Paczyński–Wiita gravity the returning debris precesses near the \
+                      hole, so the stream swings round and crashes into itself, the first \
+                      step in forming an accretion flow; in Newtonian gravity it retraces \
+                      its path. Particles that come within 2 r_s are swallowed.",
+        counts: TDE_COUNTS,
+        dt: 0.002,
+        softening: 0.02,
+        steps_per_frame: 32,
+        // The most bound debris swings out to ~2 r_t²/R = 100 before it
+        // falls back (from t ≈ 70 on).
+        view_distance: 180.0,
+        color_mode: ColorMode::Tag,
+        speed_scale: 1.0,
+        params: TDE_PARAMS,
+        restricted: false,
+        build: build_tde,
+    },
+];
+
+const SMBH_PARAMS: &[ParamSpec] = &[
+    spec("bh_mass", "black hole / disk mass", 0.005, 0.2, 0.005, 0.05),
+    spec("mass_ratio", "mass ratio B/A", 0.1, 1.0, 0.05, 1.0),
+    spec("pericenter", "pericenter", 0.25, 10.0, 0.05, 3.0),
+    spec("eccentricity", "eccentricity", 0.5, 1.5, 0.05, 1.0),
+    spec("separation", "start distance", 8.0, 60.0, 0.5, 20.0),
+    spec("incl_a", "tilt A (°)", 0.0, 180.0, 5.0, 20.0),
+    spec("arg_a", "tilt dir A (°)", -180.0, 180.0, 5.0, 0.0),
+    spec("incl_b", "tilt B (°)", 0.0, 180.0, 5.0, 45.0),
+    spec("arg_b", "tilt dir B (°)", -180.0, 180.0, 5.0, 90.0),
+];
+
+/// Star particle counts for tidal disruptions.
+const TDE_COUNTS: &[usize] = &[16_384, 4_096, 8_192, 32_768, 65_536, 131_072];
+
+const TDE_PARAMS: &[ParamSpec] = &[
+    spec(
+        "bh_mass",
+        "black hole / star mass",
+        100.0,
+        10000.0,
+        100.0,
+        1000.0,
+    ),
+    spec("beta", "penetration r_t / r_p", 0.5, 3.0, 0.05, 1.0),
+    ParamSpec {
+        choices: &["Newtonian", "Paczyński–Wiita"],
+        ..spec("gravity", "gravity", 0.0, 1.0, 1.0, 1.0)
+    },
+    spec("peri_rg", "pericenter / (GM/c²)", 8.0, 200.0, 1.0, 20.0),
 ];
 
 pub fn find(id: &str) -> Option<&'static GpuPreset> {
@@ -448,6 +535,80 @@ fn build_restricted(n: usize, seed: u64, p: &Params) -> Built {
     labelled(g, &["galaxy A", "galaxy B"])
 }
 
+fn build_smbh_merger(n: usize, seed: u64, p: &Params) -> Built {
+    let q = p.get("mass_ratio");
+    let (orbit, spins) = orbit_and_spins(p);
+    let n = n.max(4);
+    let n_b = ((n as f64 * q / (1.0 + q)).round() as usize).clamp(1, n - 3);
+    let mut a = galaxy_model(1.5, 1.0 / 3.0, 6.0, 1.0).build(n - n_b - 2, seed, 1.0);
+    let mut b = galaxy_model(1.5, 1.0 / 3.0, 6.0, q).build(n_b, seed.wrapping_add(1), 1.0);
+    a.add_central_black_hole(p.get("bh_mass"));
+    b.add_central_black_hole(p.get("bh_mass") * q);
+    let g = galaxy::encounter(&a, spins[0], &b, spins[1], &orbit, 1.0);
+    labelled(g, &["black hole A", "black hole B"])
+}
+
+/// A Plummer-sphere star (M = 1, virial radius 1) on a parabolic orbit in
+/// the xy plane past a black hole at the origin, starting 3 tidal radii
+/// out; plus a massless marker for the hole (index 0).
+fn build_tde(n: usize, seed: u64, p: &Params) -> Built {
+    let m_bh = p.get("bh_mass");
+    let r_t = m_bh.cbrt();
+    let r_p = r_t / p.get("beta");
+    let r_s = if p.get("gravity") >= 0.5 {
+        2.0 * r_p / p.get("peri_rg")
+    } else {
+        0.0
+    };
+    // Parabolic (E = 0) in Φ = −M/(r − r_s): v² = 2M/(r − r_s), with the
+    // angular momentum of the pericenter, L = r_p v_p.
+    let r0 = 3.0 * r_t;
+    let l = r_p * (2.0 * m_bh / (r_p - r_s)).sqrt();
+    let v0 = (2.0 * m_bh / (r0 - r_s)).sqrt();
+    let vt = l / r0;
+    let vr = -(v0 * v0 - vt * vt).max(0.0).sqrt();
+    // Orbital phase at r0: integrate dφ/dr = (L/r²)/|v_r| from r_p, so the
+    // pericenter lies along +x.
+    let steps = 4000;
+    let mut phi = 0.0;
+    let u = |r: f64| {
+        let v2 = 2.0 * m_bh / (r - r_s);
+        let vt = l / r;
+        (l / (r * r)) / (v2 - vt * vt).max(1e-300).sqrt()
+    };
+    // Substitute r = r_p + s² to remove the 1/√(r − r_p) singularity.
+    let s_max = (r0 - r_p).sqrt();
+    for k in 0..steps {
+        let s = (k as f64 + 0.5) / steps as f64 * s_max;
+        phi += u(r_p + s * s) * 2.0 * s * s_max / steps as f64;
+    }
+    let (sin, cos) = (-phi).sin_cos();
+    let radial = sim_core::DVec3::new(cos, sin, 0.0);
+    let tangential = sim_core::DVec3::new(-sin, cos, 0.0);
+    let (x0, v_star) = (r0 * radial, vr * radial + vt * tangential);
+
+    let star = ic::plummer_sphere(n.saturating_sub(1).max(1), seed);
+    let mut particles = Particles::with_capacity(star.len() + 1);
+    particles.push(0.0, sim_core::DVec3::ZERO, sim_core::DVec3::ZERO);
+    particles.extend_shifted(&star, x0, v_star);
+    // Near side at pericenter (towards the hole, −x) ends up bound.
+    let mut tags = vec![BLACK_HOLE_TAG];
+    tags.extend(
+        star.pos
+            .iter()
+            .map(|x| (0.5 + 0.5 * x.x.clamp(-1.0, 1.0)) as f32),
+    );
+    Built {
+        particles,
+        tags: Some(tags),
+        tracked: vec![("black hole", 0), ("star", 1)],
+        central: CentralMass {
+            mass: m_bh as f32,
+            r_s: r_s as f32,
+        },
+    }
+}
+
 fn build_merger(n: usize, seed: u64, p: &Params) -> Built {
     let q = p.get("mass_ratio");
     let (orbit, spins) = orbit_and_spins(p);
@@ -485,6 +646,7 @@ fn labelled(g: Galaxies, names: &[&'static str]) -> Built {
             match g.population[i] {
                 Population::Halo => -1.0,
                 Population::Bulge | Population::Nucleus => 0.5,
+                Population::BlackHole => BLACK_HOLE_TAG,
                 Population::Disk | Population::Test => {
                     let s = ((p.pos[i] - center(k)).length() / extent[k]).min(1.0) as f32;
                     if k == 0 {
@@ -506,6 +668,7 @@ fn labelled(g: Galaxies, names: &[&'static str]) -> Built {
         particles: g.particles,
         tags: Some(tags),
         tracked,
+        central: CentralMass::default(),
     }
 }
 
@@ -562,7 +725,10 @@ impl GpuRun {
             steps_per_frame: preset.default_steps(count),
             count,
             values,
-            params: NBodyParams::direct(preset.dt as f32, preset.softening as f32),
+            params: NBodyParams {
+                central: built.central,
+                ..NBodyParams::direct(preset.dt as f32, preset.softening as f32)
+            },
             solver: SolverChoice::Auto,
             theta: DEFAULT_THETA,
             sources: built
@@ -702,6 +868,21 @@ impl GpuRun {
         self.built.tracked.iter().map(|t| t.0).collect()
     }
 
+    /// Distance between the two tracked black holes, when the scene has
+    /// two (as of the latest readback).
+    pub fn black_hole_separation(&self) -> Option<f64> {
+        let holes: Vec<usize> = (0..self.built.tracked.len())
+            .filter(|&k| self.built.tracked[k].0.starts_with("black hole "))
+            .collect();
+        let [a, b] = holes[..] else {
+            return None;
+        };
+        Some(
+            self.tracked_position(a)?
+                .distance(self.tracked_position(b)?) as f64,
+        )
+    }
+
     /// Latest known position of tracked particle `k`: from the GPU once a
     /// readback has landed, else the initial position.
     pub fn tracked_position(&self, k: usize) -> Option<Vec3> {
@@ -716,8 +897,10 @@ impl GpuRun {
         })
     }
 
-    /// Make sure the system lives on the GPU and the renderer draws it.
-    pub(crate) fn sync(&mut self, renderer: &mut Renderer, gpu: &Gpu) {
+    /// Make sure the system lives on the GPU with the current parameters;
+    /// true if its buffers are new (so whatever draws them must rebind).
+    pub(crate) fn ensure(&mut self, gpu: &Gpu) -> bool {
+        let mut created = false;
         if self.nbody.is_none() {
             let mut nb = GpuNBody::new(
                 &gpu.device,
@@ -728,8 +911,8 @@ impl GpuRun {
             let indices: Vec<usize> = self.built.tracked.iter().map(|t| t.1).collect();
             nb.set_tracked(&gpu.device, &indices);
             self.nbody = Some(nb);
-            self.rebind = true;
             self.params_dirty = false;
+            created = true;
         }
         if self.params_dirty {
             if let Some(nb) = &mut self.nbody {
@@ -737,16 +920,23 @@ impl GpuRun {
             }
             self.params_dirty = false;
         }
+        created
+    }
+
+    /// The live particles, once [`ensure`](Self::ensure) has put them on the GPU.
+    pub(crate) fn particle_source(&self) -> Option<ParticleSource<'_>> {
+        self.nbody.as_ref().map(|nb| ParticleSource {
+            pos: nb.pos_buffer(),
+            vel: nb.vel_buffer(),
+            count: nb.len(),
+        })
+    }
+
+    /// Make sure the system lives on the GPU and the renderer draws it.
+    pub(crate) fn sync(&mut self, renderer: &mut Renderer, gpu: &Gpu) {
+        self.rebind |= self.ensure(gpu);
         if self.rebind {
-            let nb = self.nbody.as_ref().unwrap();
-            renderer.set_particle_source(
-                gpu,
-                Some(ParticleSource {
-                    pos: nb.pos_buffer(),
-                    vel: nb.vel_buffer(),
-                    count: nb.len(),
-                }),
-            );
+            renderer.set_particle_source(gpu, self.particle_source());
             self.rebind = false;
         }
     }

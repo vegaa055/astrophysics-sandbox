@@ -387,8 +387,33 @@ impl App {
                 None => s.scene.id().to_string(),
             },
         };
+        let mut extra = String::new();
+        if let Some(p) = s.scene.precession() {
+            let arcmin = |x: Option<f64>| {
+                x.map_or("…".to_string(), |r| {
+                    format!("{:.2}′", r.to_degrees() * 60.0)
+                })
+            };
+            extra += &format!(
+                " · {}–{} pericentre {}/orbit (GR {}, {} orbits)",
+                p.pair.0,
+                p.pair.1,
+                arcmin(p.mean),
+                arcmin(p.predicted),
+                p.orbits
+            );
+        }
+        if s.scene.merges() > 0 {
+            extra += &format!(" · {} merged", s.scene.merges());
+        }
+        if let Some(d) = s.scene.black_hole_separation() {
+            extra += &format!(" · BH separation {d:.3}");
+        }
+        if let Some(g) = s.scene.black_hole().and_then(|b| b.backdrop()) {
+            extra += &format!(" · backdrop N {} t {:.2}", g.count(), g.time());
+        }
         s.window.set_title(&format!(
-            "Astrophysics Sandbox — {what} · {fps:.0} fps · gpu {gpu} · {}",
+            "Astrophysics Sandbox — {what}{extra} · {fps:.0} fps · gpu {gpu} · {}",
             s.gpu.adapter_label()
         ));
         self.stats_start = Instant::now();

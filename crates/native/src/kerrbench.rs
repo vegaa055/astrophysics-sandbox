@@ -23,7 +23,7 @@ pub fn run(sizes: &[(u32, u32)]) {
             let mut tracer = KerrTracer::new(&device, w, h);
             tracer.moving_stride = 1;
             tracer.max_samples = u32::MAX;
-            tracer.set_view(&queue, view);
+            tracer.set_view(&device, &queue, view);
             tracer.restart();
             let mut pass = || {
                 tracer.prepare(&queue);

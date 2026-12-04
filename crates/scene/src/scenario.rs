@@ -165,6 +165,11 @@ impl Scene {
                 if self.speed != f.preset.speed {
                     s.speed = Some(self.speed);
                 }
+                for (spec, v) in f.params() {
+                    if v != spec.default {
+                        s.params.insert(spec.key.to_string(), v);
+                    }
+                }
             }
             Content::Gpu(g) => {
                 let p = g.preset;
@@ -279,6 +284,14 @@ impl Scene {
         if let Some(speed) = s.speed {
             scene.speed = finite("speed", speed)?;
         }
+        for (key, &v) in &s.params {
+            if !v.is_finite() {
+                return Err(format!("{key} must be a number"));
+            }
+            if !scene.set_param_value(key, v) {
+                return Err(format!("scene {:?} has no parameter {key:?}", s.scene));
+            }
+        }
         Ok(scene)
     }
 }
@@ -368,6 +381,30 @@ mod tests {
             Scene::from_scenario(&Scenario::from_query(&s.to_query()).unwrap().unwrap()).unwrap();
         assert_eq!(again.scenario(), s);
         assert_eq!(again.simulation().unwrap().param(), 1e-3);
+    }
+
+    #[test]
+    fn relativity_settings_round_trip() {
+        let mut scene = Scene::load("s-stars", 0, 0).unwrap();
+        assert!(scene.set_param_value("light_speed", 0.1));
+        assert!(scene.set_param_value("gravity", 0.0));
+        let s = scene.scenario();
+        assert_eq!(s.params.get("light_speed"), Some(&0.1));
+        let again =
+            Scene::from_scenario(&Scenario::from_query(&s.to_query()).unwrap().unwrap()).unwrap();
+        assert_eq!(again.scenario(), s);
+        assert!(
+            again.few_body().unwrap().relativity().is_none(),
+            "Newtonian"
+        );
+        assert!(
+            Scene::from_scenario(
+                &Scenario::from_query("scene=binary&p.gravity=1")
+                    .unwrap()
+                    .unwrap()
+            )
+            .is_err()
+        );
     }
 
     #[test]

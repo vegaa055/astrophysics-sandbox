@@ -12,13 +12,15 @@ use glam::Vec3;
 use render::{Gpu, OrbitCamera, PointVertex, Renderer};
 use sim_core::Simulation;
 use sim_core::integrators::IntegratorKind;
-use sim_core::kepler;
+use sim_core::kepler::{self, Elements};
+use sim_core::pn;
 use sim_core::presets::{self, Preset};
 
 pub use blackhole::{BLACK_HOLE_PRESETS, BlackHole, BlackHolePreset};
+use gpu::spec;
 pub use gpu::{
-    AUTO_TREE_SOURCES, DEFAULT_THETA, GPU_PRESETS, GpuPreset, GpuRun, MAX_DIRECT_SOURCES,
-    ParamSpec, SolverChoice,
+    AUTO_TREE_SOURCES, BLACK_HOLE_TAG, DEFAULT_THETA, GPU_PRESETS, GpuPreset, GpuRun,
+    MAX_DIRECT_SOURCES, ParamSpec, SolverChoice,
 };
 pub use scenario::Scenario;
 pub use sim_gpu::Solver;
@@ -92,10 +94,33 @@ pub struct FrameStats {
     pub capped: bool,
 }
 
+/// Gravity choices of few-body scenes with relativity.
+const GRAVITY_CHOICES: &[&str] = &["Newtonian", "1PN", "1PN + 2.5PN"];
+
+const fn relativity_params(gravity: f64) -> [ParamSpec; 2] {
+    [
+        ParamSpec {
+            choices: GRAVITY_CHOICES,
+            ..spec("gravity", "gravity", 0.0, 2.0, 1.0, gravity)
+        },
+        spec("light_speed", "speed of light ×", 0.02, 2.0, 0.01, 1.0),
+    ]
+}
+
+const PN1_PARAMS: [ParamSpec; 2] = relativity_params(1.0);
+const INSPIRAL_PARAMS: [ParamSpec; 2] = relativity_params(2.0);
+
 pub struct FewBody {
     pub sim: Simulation,
     pub preset: &'static Preset,
+    /// Relativity settings (empty for Newtonian-only presets).
+    params: &'static [ParamSpec],
+    values: Vec<f64>,
     trails: Trails,
+    /// Colour of each body (kept through mergers).
+    colors: Vec<f32>,
+    /// Mergers already applied to the trails.
+    merges_seen: usize,
     /// Simulation time between trail samples (fixed per preset, so trail
     /// resolution does not depend on frame rate or playback speed).
     trail_spacing: f64,
@@ -103,9 +128,90 @@ pub struct FewBody {
 }
 
 impl FewBody {
+    fn new(preset: &'static Preset) -> Self {
+        let sim = preset.simulation();
+        let n = sim.system.len();
+        let params: &'static [ParamSpec] = match preset.relativity {
+            None => &[],
+            Some(r) if r.pn25 => &INSPIRAL_PARAMS,
+            Some(_) => &PN1_PARAMS,
+        };
+        Self {
+            sim,
+            preset,
+            params,
+            values: params.iter().map(|p| p.default).collect(),
+            trails: Trails::new(n, TRAIL_SAMPLES),
+            colors: (0..n).map(|i| body_color(i, n)).collect(),
+            merges_seen: 0,
+            trail_spacing: preset.speed / TRAIL_SAMPLES_PER_SECOND,
+            next_sample: 0.0,
+        }
+    }
+
     fn restart_trails(&mut self) {
+        let n = self.sim.system.len();
+        if self.trails.bodies() != n {
+            self.trails = Trails::new(n, TRAIL_SAMPLES);
+            self.colors = (0..n).map(|i| body_color(i, n)).collect();
+        }
         self.trails.clear();
         self.next_sample = self.sim.system.time;
+        self.merges_seen = 0;
+    }
+
+    /// Relativity parameters with their values.
+    pub fn params(&self) -> Vec<(ParamSpec, f64)> {
+        self.params
+            .iter()
+            .copied()
+            .zip(self.values.iter().copied())
+            .collect()
+    }
+
+    /// Set relativity parameter `key` and restart; false if there is none.
+    fn set_value(&mut self, key: &str, value: f64) -> bool {
+        let (Some(i), Some(base)) = (
+            self.params.iter().position(|s| s.key == key),
+            self.preset.relativity,
+        ) else {
+            return false;
+        };
+        if !value.is_finite() {
+            return false;
+        }
+        let s = self.params[i];
+        self.values[i] = value.clamp(s.min, s.max);
+        if !s.choices.is_empty() {
+            self.values[i] = self.values[i].round();
+        }
+        let get = |k: &str| self.values[self.params.iter().position(|s| s.key == k).unwrap()];
+        let gravity = get("gravity");
+        let rel = (gravity >= 1.0).then(|| pn::Relativity {
+            c: base.c * get("light_speed"),
+            pn1: true,
+            pn25: gravity >= 2.0,
+            ..base
+        });
+        self.sim.set_relativity(rel);
+        self.restart_trails();
+        true
+    }
+
+    /// The post-Newtonian terms in effect.
+    pub fn relativity(&self) -> Option<pn::Relativity> {
+        self.sim.system.active_relativity().copied()
+    }
+
+    /// Drop the trails of bodies removed by mergers since the last call.
+    fn apply_merges(&mut self) {
+        for m in &self.sim.merges()[self.merges_seen..] {
+            self.trails.remove(m.removed);
+            if m.removed < self.colors.len() {
+                self.colors.remove(m.removed);
+            }
+        }
+        self.merges_seen = self.sim.merges().len();
     }
 
     /// Advance by `duration`, sampling trails every `trail_spacing` of simulation time.
@@ -120,6 +226,7 @@ impl FewBody {
                 MAX_STEPS_PER_FRAME - stats.steps,
             );
             stats.steps += r.steps;
+            self.apply_merges();
             if self.sim.system.time >= self.next_sample - tol {
                 self.trails.push(&self.sim.system.particles.pos);
                 self.next_sample = self.sim.system.time + self.trail_spacing;
@@ -137,6 +244,25 @@ pub enum Content {
     FewBody(Box<FewBody>),
     Gpu(Box<GpuRun>),
     BlackHole(Box<BlackHole>),
+}
+
+/// Apsidal precession of a watched pair, measured and predicted.
+#[derive(Clone, Debug)]
+pub struct Precession {
+    /// Names of the two bodies.
+    pub pair: (String, String),
+    /// Advance between the two most recent apocenters, radians.
+    pub last: Option<f64>,
+    /// Mean advance per orbit so far, radians.
+    pub mean: Option<f64>,
+    /// Orbits measured.
+    pub orbits: usize,
+    /// The 1PN prediction 6πGM/(c²a(1 − e²)) for the current osculating
+    /// orbit (None without 1PN terms or once the pair has merged).
+    pub predicted: Option<f64>,
+    /// Current semi-major axis and eccentricity of the pair.
+    pub a: Option<f64>,
+    pub e: Option<f64>,
 }
 
 /// Orbital elements of a watched hierarchical triple (e.g. Kozai–Lidov).
@@ -176,16 +302,8 @@ impl Scene {
             return Some(Self::with_content(Content::BlackHole(Box::new(bh)), 0.0));
         }
         let preset = presets::find(id)?;
-        let sim = preset.simulation();
-        let trails = Trails::new(sim.system.len(), TRAIL_SAMPLES);
         Some(Self::with_content(
-            Content::FewBody(Box::new(FewBody {
-                sim,
-                preset,
-                trails,
-                trail_spacing: preset.speed / TRAIL_SAMPLES_PER_SECOND,
-                next_sample: 0.0,
-            })),
+            Content::FewBody(Box::new(FewBody::new(preset))),
             preset.speed,
         ))
     }
@@ -254,23 +372,79 @@ impl Scene {
     }
 
     /// The scene's adjustable parameters with their current values: GPU
-    /// initial conditions or black hole settings (empty for few-body
-    /// scenes).
+    /// initial conditions, black hole settings, or the relativity of a
+    /// few-body scene (empty for Newtonian-only ones).
     pub fn params(&self) -> Vec<(ParamSpec, f64)> {
         let (specs, values) = match &self.content {
             Content::Gpu(g) => (g.preset.params, g.values()),
             Content::BlackHole(b) => (b.preset.params, b.values()),
-            Content::FewBody(_) => return vec![],
+            Content::FewBody(f) => return f.params(),
         };
         specs.iter().copied().zip(values.iter().copied()).collect()
     }
 
-    /// Simulation time (0 for black holes).
+    /// Unit of simulation time ("" for N-body units).
+    pub fn time_unit(&self) -> &'static str {
+        match &self.content {
+            Content::FewBody(f) => f.preset.time_unit,
+            _ => "",
+        }
+    }
+
+    /// The watched pair's apsidal precession (few-body scenes that watch
+    /// one).
+    pub fn precession(&self) -> Option<Precession> {
+        let f = self.few_body()?;
+        let t = f.sim.apsides()?;
+        let (i, j) = t.pair;
+        let name = |k: usize| {
+            f.preset
+                .names
+                .get(k)
+                .map_or_else(|| format!("body {}", k + 1), |s| s.to_string())
+        };
+        let sys = &f.sim.system;
+        let merged = !f.sim.merges().is_empty();
+        let el = (!merged && i.max(j) < sys.len())
+            .then(|| Elements::of_pair(&sys.particles, i, j, sys.g))
+            .filter(|el| el.is_bound());
+        let predicted = match (f.relativity(), el) {
+            (Some(rel), Some(el)) if rel.pn1 => Some(pn::precession_per_orbit(
+                sys.g * (sys.particles.mass[i] + sys.particles.mass[j]),
+                rel.c,
+                el.a,
+                el.e,
+            )),
+            _ => None,
+        };
+        Some(Precession {
+            pair: (name(i), name(j)),
+            last: t.shifts.last().copied(),
+            mean: t.mean_shift(),
+            orbits: t.shifts.len(),
+            predicted,
+            a: el.map(|e| e.a),
+            e: el.map(|e| e.e),
+        })
+    }
+
+    /// Few-body scenes: number of mergers so far.
+    pub fn merges(&self) -> usize {
+        self.few_body().map_or(0, |f| f.sim.merges().len())
+    }
+
+    /// Distance between the two black holes of a GPU scene that has two
+    /// (as of the latest readback).
+    pub fn black_hole_separation(&self) -> Option<f64> {
+        self.gpu_run()?.black_hole_separation()
+    }
+
+    /// Simulation time (of the backdrop, for black holes).
     pub fn time(&self) -> f64 {
         match &self.content {
             Content::FewBody(f) => f.sim.system.time,
             Content::Gpu(g) => g.time(),
-            Content::BlackHole(_) => 0.0,
+            Content::BlackHole(b) => b.backdrop().map_or(0.0, GpuRun::time),
         }
     }
 
@@ -279,7 +453,7 @@ impl Scene {
         match &self.content {
             Content::FewBody(f) => f.sim.steps(),
             Content::Gpu(g) => g.steps(),
-            Content::BlackHole(_) => 0,
+            Content::BlackHole(b) => b.backdrop().map_or(0, GpuRun::steps),
         }
     }
 
@@ -288,6 +462,8 @@ impl Scene {
     /// parabolic orbit with E₀ ≈ 0, so a relative error means nothing.
     pub fn energy_error(&self) -> Option<f64> {
         match &self.content {
+            // A merger takes the pair's binding energy with it.
+            Content::FewBody(f) if !f.sim.merges().is_empty() => None,
             Content::FewBody(f) => Some(f.sim.drift().energy),
             Content::Gpu(g) if g.is_restricted() => None,
             Content::Gpu(g) => g.energies().map(|(base, e)| e.energy_error(&base)),
@@ -299,7 +475,7 @@ impl Scene {
         match &self.content {
             Content::FewBody(f) => f.sim.system.len(),
             Content::Gpu(g) => g.count(),
-            Content::BlackHole(_) => 0,
+            Content::BlackHole(b) => b.backdrop().map_or(0, GpuRun::count),
         }
     }
 
@@ -323,9 +499,18 @@ impl Scene {
     /// Labels of what the camera can follow, indexed as [`Scene::follow`].
     pub fn follow_options(&self) -> Vec<String> {
         match &self.content {
-            Content::FewBody(f) => (0..f.sim.system.len())
-                .map(|i| format!("body {} (m = {:.3})", i + 1, f.sim.system.particles.mass[i]))
-                .collect(),
+            Content::FewBody(f) => {
+                let n = f.sim.system.len();
+                let named = f.preset.names.len() == n && f.sim.merges().is_empty();
+                (0..n)
+                    .map(|i| match named {
+                        true => f.preset.names[i].to_string(),
+                        false => {
+                            format!("body {} (m = {:.3})", i + 1, f.sim.system.particles.mass[i])
+                        }
+                    })
+                    .collect()
+            }
             Content::Gpu(g) => g.tracked_labels().iter().map(|s| s.to_string()).collect(),
             Content::BlackHole(_) => vec![],
         }
@@ -381,7 +566,7 @@ impl Scene {
                 f.restart_trails();
             }
             Content::Gpu(g) => g.reset(),
-            Content::BlackHole(_) => {}
+            Content::BlackHole(b) => b.reset(),
         }
         self.dirty = true;
     }
@@ -412,7 +597,11 @@ impl Scene {
                 changed
             }
             Content::BlackHole(b) => b.set_value(key, value),
-            Content::FewBody(_) => false,
+            Content::FewBody(f) => {
+                let changed = f.set_value(key, value);
+                self.dirty |= changed;
+                changed
+            }
         }
     }
 
@@ -459,7 +648,7 @@ impl Scene {
                 renderer.camera = OrbitCamera {
                     distance: f.preset.view_distance as f32,
                     yaw: 0.0,
-                    pitch: 0.3,
+                    pitch: f.preset.view_pitch as f32,
                     auto_rotate: 0.0,
                     ..OrbitCamera::default()
                 };
@@ -498,7 +687,9 @@ impl Scene {
             Content::FewBody(_) => {
                 renderer.frame(gpu, dt as f32, |_, _| {});
             }
-            Content::BlackHole(b) => b.frame(renderer, gpu, dt as f32, attach),
+            Content::BlackHole(b) => {
+                stats.steps = b.frame(renderer, gpu, dt as f32, attach, paused) as usize;
+            }
         }
         self.last_frame = stats;
         stats
@@ -533,7 +724,8 @@ impl Scene {
                     renderer.set_particle_source(gpu, None);
                     renderer.set_image_source(gpu, None);
                 }
-                let n = f.sim.system.len();
+                let colors = &f.colors;
+                let color = |i: usize| colors.get(i).copied().unwrap_or(0.5);
                 let points: Vec<PointVertex> = f
                     .sim
                     .system
@@ -541,10 +733,10 @@ impl Scene {
                     .pos
                     .iter()
                     .enumerate()
-                    .map(|(i, x)| PointVertex::new(*x, body_color(i, n)))
+                    .map(|(i, x)| PointVertex::new(*x, color(i)))
                     .collect();
                 renderer.update_points(gpu, &points);
-                let (data, samples) = f.trails.vertices(|i| body_color(i, n));
+                let (data, samples) = f.trails.vertices(color);
                 renderer.set_trails(gpu, data, samples as u32);
             }
             Content::BlackHole(_) => {
@@ -597,6 +789,52 @@ mod tests {
         assert!(scene.simulation().unwrap().system.time > 0.0);
         scene.reset();
         assert_eq!(scene.simulation().unwrap().system.time, 0.0);
+    }
+
+    #[test]
+    fn merging_black_holes_drop_a_body_and_its_trail() {
+        let mut scene = Scene::load("bbh", 0, 0).unwrap();
+        for _ in 0..1000 {
+            scene.update(0.25);
+            if scene.merges() > 0 {
+                break;
+            }
+        }
+        assert_eq!(scene.merges(), 1);
+        assert_eq!(scene.body_count(), 1);
+        assert_eq!(scene.few_body().unwrap().trails.bodies(), 1);
+        assert_eq!(scene.follow_options().len(), 1);
+        assert!(scene.energy_error().is_none());
+        let p = scene.precession().unwrap();
+        assert!(p.orbits >= 5 && p.predicted.is_none(), "{p:?}");
+        // The lone remnant keeps drifting at the playback speed (an
+        // unconstrained adaptive step used to run the clock away).
+        let (t0, speed) = (scene.time(), scene.speed);
+        for _ in 0..600 {
+            scene.update(1.0 / 60.0);
+        }
+        let dt = scene.time() - t0;
+        assert!((dt - 10.0 * speed).abs() < 1e-6 * speed, "advanced {dt}");
+        let x = scene.simulation().unwrap().system.particles.pos[0];
+        assert!(x.is_finite() && x.length() < 1.0, "remnant at {x}");
+        scene.reset();
+        assert_eq!(scene.body_count(), 2);
+        assert_eq!(scene.few_body().unwrap().trails.bodies(), 2);
+    }
+
+    #[test]
+    fn s2_precession_is_reported_with_its_prediction() {
+        let mut scene = Scene::load("s-stars", 0, 0).unwrap();
+        assert_eq!(scene.time_unit(), "yr");
+        assert_eq!(scene.follow_options()[1], "S2");
+        while scene.precession().unwrap().orbits < 1 {
+            scene.update(1.0);
+        }
+        let p = scene.precession().unwrap();
+        let arcmin = |x: f64| x.to_degrees() * 60.0;
+        assert_eq!(p.pair, ("Sgr A*".to_string(), "S2".to_string()));
+        assert!((arcmin(p.last.unwrap()) - 12.1).abs() < 0.3, "{p:?}");
+        assert!((arcmin(p.predicted.unwrap()) - 12.1).abs() < 0.3, "{p:?}");
     }
 
     #[test]

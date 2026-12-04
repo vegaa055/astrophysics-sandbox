@@ -38,7 +38,8 @@ impl OrbitCamera {
 
     /// Zoom by a wheel delta: positive values move away.
     pub fn zoom(&mut self, delta: f32) {
-        self.distance = (self.distance * (1.0 + delta * 0.001).clamp(0.5, 2.0)).clamp(0.05, 500.0);
+        self.distance =
+            (self.distance * (1.0 + delta * 0.001).clamp(0.5, 2.0)).clamp(0.05, 100_000.0);
     }
 
     /// Slide the target in the view plane by a drag of (`dx_px`, `dy_px`) on

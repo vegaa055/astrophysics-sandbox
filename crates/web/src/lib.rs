@@ -279,6 +279,14 @@ mod app {
             self.scene.black_hole().is_some()
         }
 
+        /// Black holes with a live simulation behind them (lensed).
+        #[wasm_bindgen(getter)]
+        pub fn has_backdrop(&self) -> bool {
+            self.scene
+                .black_hole()
+                .is_some_and(|b| b.backdrop().is_some())
+        }
+
         /// Black holes: full-resolution samples per pixel so far.
         #[wasm_bindgen(getter)]
         pub fn samples(&self) -> u32 {
@@ -528,6 +536,45 @@ mod app {
         #[wasm_bindgen(getter)]
         pub fn time(&self) -> f64 {
             self.scene.time()
+        }
+
+        /// Unit of `time` ("" for N-body units).
+        #[wasm_bindgen(getter)]
+        pub fn time_unit(&self) -> String {
+            self.scene.time_unit().to_string()
+        }
+
+        /// Apsidal precession of the watched pair, as JSON `{pair, last,
+        /// mean, predicted, orbits, a, e}` with angles in arcminutes per
+        /// orbit (null until measured); undefined if the scene watches none.
+        #[wasm_bindgen(getter)]
+        pub fn precession(&self) -> Option<String> {
+            let p = self.scene.precession()?;
+            let arcmin = |x: Option<f64>| x.map(|r| r.to_degrees() * 60.0);
+            Some(
+                serde_json::json!({
+                    "pair": [p.pair.0, p.pair.1],
+                    "last": arcmin(p.last),
+                    "mean": arcmin(p.mean),
+                    "predicted": arcmin(p.predicted),
+                    "orbits": p.orbits,
+                    "a": p.a,
+                    "e": p.e,
+                })
+                .to_string(),
+            )
+        }
+
+        /// Black hole mergers so far (few-body scenes with radiation reaction).
+        #[wasm_bindgen(getter)]
+        pub fn merges(&self) -> u32 {
+            self.scene.merges() as u32
+        }
+
+        /// Distance between a GPU scene's two black holes, if it has two.
+        #[wasm_bindgen(getter)]
+        pub fn black_hole_separation(&self) -> Option<f64> {
+            self.scene.black_hole_separation()
         }
 
         /// |ΔE/E₀| since the start of the run. GPU scenes measure it

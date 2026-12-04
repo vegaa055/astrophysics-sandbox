@@ -60,6 +60,19 @@ pub struct ImageSource<'a> {
     pub buffer: &'a wgpu::Buffer,
     pub width: u32,
     pub height: u32,
+    /// An environment seen through the lens, added to the image.
+    pub environment: Option<EnvironmentSource<'a>>,
+}
+
+/// Where each pixel's rays escaped to (one `vec4<f32>` per pixel: Σ unit
+/// direction, 4096 · escaped samples + Σ mip level), and the cube map to
+/// look those directions up in. `rotation` turns the directions into the
+/// cube map's frame. Scaled by [`Renderer::environment_gain`].
+pub struct EnvironmentSource<'a> {
+    pub directions: &'a wgpu::Buffer,
+    pub cube: &'a wgpu::TextureView,
+    pub mip_levels: u32,
+    pub rotation: glam::Mat3,
 }
 
 #[repr(C)]
@@ -67,22 +80,26 @@ pub struct ImageSource<'a> {
 struct ImageUniform {
     size: [u32; 2],
     viewport: [f32; 2],
+    gain: f32,
+    max_lod: f32,
+    _pad: [f32; 2],
+    rotation: [[f32; 4]; 3],
 }
 
 /// Shared by every scene shader; must match `struct Camera` in common.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
-struct CameraUniform {
-    view_proj: [[f32; 4]; 4],
-    viewport: [f32; 2],
-    point_size_px: f32,
-    brightness: f32,
-    trail_len: u32,
-    trail_brightness: f32,
-    speed_scale: f32,
-    color_mode: u32,
-    dark_brightness: f32,
-    _pad: [f32; 3],
+pub(crate) struct CameraUniform {
+    pub view_proj: [[f32; 4]; 4],
+    pub viewport: [f32; 2],
+    pub point_size_px: f32,
+    pub brightness: f32,
+    pub trail_len: u32,
+    pub trail_brightness: f32,
+    pub speed_scale: f32,
+    pub color_mode: u32,
+    pub dark_brightness: f32,
+    pub _pad: [f32; 3],
 }
 
 /// A storage buffer of `PointVertex` and the bind group that exposes it.
@@ -150,7 +167,7 @@ impl PointBuffer {
 const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
 
 /// A scene shader: common.wgsl (camera, palette, sprites) + `body`.
-fn scene_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
+pub(crate) fn scene_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
     device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(label),
         source: wgpu::ShaderSource::Wgsl(Cow::Owned(format!("{COMMON_WGSL}\n{body}"))),
@@ -172,6 +189,8 @@ pub struct Renderer {
     pub dark_brightness: f32,
     /// Exposure, bloom and tone mapping.
     pub post: PostSettings,
+    /// Brightness of an image's environment (see [`EnvironmentSource`]).
+    pub environment_gain: f32,
     background: wgpu::RenderPipeline,
     points_pipeline: wgpu::RenderPipeline,
     trails_pipeline: wgpu::RenderPipeline,
@@ -186,9 +205,13 @@ pub struct Renderer {
     particles: Option<(wgpu::BindGroup, u32)>,
     image_pipeline: wgpu::RenderPipeline,
     image_layout: wgpu::BindGroupLayout,
+    image_env_pipeline: wgpu::RenderPipeline,
+    image_env_layout: wgpu::BindGroupLayout,
+    env_sampler: wgpu::Sampler,
     image_uniform: wgpu::Buffer,
-    /// Ray-traced image and its size, drawn instead of the background.
-    image: Option<(wgpu::BindGroup, [u32; 2])>,
+    /// Ray-traced image, its size, whether it has an environment, and the
+    /// fixed part of its uniform.
+    image: Option<(wgpu::BindGroup, [u32; 2], bool, ImageUniform)>,
     post_fx: Post,
     timer: Option<GpuTimer>,
 }
@@ -256,8 +279,41 @@ impl Renderer {
                 },
             ],
         });
+        let fragment_storage = |binding| wgpu::BindGroupLayoutEntry {
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ..storage_entry(binding)
+        };
+        let image_env_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("image + environment layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ..uniform_entry
+                },
+                fragment_storage(1),
+                fragment_storage(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::Cube,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
         let bg_layout = pipeline_layout("background layout", &[]);
         let image_pl = pipeline_layout("image layout", &[Some(&image_layout)]);
+        let image_env_pl =
+            pipeline_layout("image + environment layout", &[Some(&image_env_layout)]);
         let points_layout = pipeline_layout("points layout", &[Some(&layout)]);
         let particles_pl = pipeline_layout("particles layout", &[Some(&particles_layout)]);
 
@@ -305,6 +361,15 @@ impl Renderer {
         let background = pipeline("background", &bg_module, &bg_layout, tri, None);
         let image_module = device.create_shader_module(wgpu::include_wgsl!("shaders/image.wgsl"));
         let image_pipeline = pipeline("image", &image_module, &image_pl, tri, None);
+        let image_env_module =
+            device.create_shader_module(wgpu::include_wgsl!("shaders/image_env.wgsl"));
+        let image_env_pipeline = pipeline(
+            "image + environment",
+            &image_env_module,
+            &image_env_pl,
+            tri,
+            None,
+        );
         let points_pipeline = pipeline("points", &pts_module, &points_layout, tri, additive);
         let particles_pipeline =
             pipeline("particles", &particle_module, &particles_pl, tri, additive);
@@ -332,6 +397,7 @@ impl Renderer {
             color_mode: ColorMode::default(),
             dark_brightness: 0.15,
             post: PostSettings::default(),
+            environment_gain: 1.0,
             background,
             points_pipeline,
             trails_pipeline,
@@ -342,6 +408,15 @@ impl Renderer {
             particles: None,
             image_pipeline,
             image_layout,
+            image_env_pipeline,
+            image_env_layout,
+            env_sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+                label: Some("environment"),
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                ..Default::default()
+            }),
             image_uniform: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("image"),
                 size: std::mem::size_of::<ImageUniform>() as u64,
@@ -411,21 +486,57 @@ impl Renderer {
     /// stop with `None`. Call again whenever the buffer is reallocated.
     pub fn set_image_source(&mut self, gpu: &Gpu, source: Option<ImageSource<'_>>) {
         self.image = source.map(|s| {
-            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("image"),
-                layout: &self.image_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: self.image_uniform.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: s.buffer.as_entire_binding(),
-                    },
-                ],
-            });
-            (group, [s.width, s.height])
+            let mut uniform = ImageUniform {
+                size: [s.width, s.height],
+                viewport: [0.0; 2],
+                gain: 0.0,
+                max_lod: 0.0,
+                _pad: [0.0; 2],
+                rotation: [[0.0; 4]; 3],
+            };
+            let uniform_entry = wgpu::BindGroupEntry {
+                binding: 0,
+                resource: self.image_uniform.as_entire_binding(),
+            };
+            let pixels_entry = wgpu::BindGroupEntry {
+                binding: 1,
+                resource: s.buffer.as_entire_binding(),
+            };
+            let group = match &s.environment {
+                None => gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("image"),
+                    layout: &self.image_layout,
+                    entries: &[uniform_entry, pixels_entry],
+                }),
+                Some(env) => {
+                    uniform.max_lod = env.mip_levels.saturating_sub(1) as f32;
+                    uniform.rotation = env
+                        .rotation
+                        .to_cols_array_2d()
+                        .map(|[x, y, z]| [x, y, z, 0.0]);
+                    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                        label: Some("image + environment"),
+                        layout: &self.image_env_layout,
+                        entries: &[
+                            uniform_entry,
+                            pixels_entry,
+                            wgpu::BindGroupEntry {
+                                binding: 2,
+                                resource: env.directions.as_entire_binding(),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 3,
+                                resource: wgpu::BindingResource::TextureView(env.cube),
+                            },
+                            wgpu::BindGroupEntry {
+                                binding: 4,
+                                resource: wgpu::BindingResource::Sampler(&self.env_sampler),
+                            },
+                        ],
+                    })
+                }
+            };
+            (group, [s.width, s.height], s.environment.is_some(), uniform)
         });
     }
 
@@ -510,10 +621,11 @@ impl Renderer {
         };
         gpu.queue
             .write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniform));
-        if let Some((_, size)) = &self.image {
+        if let Some((_, _, _, fixed)) = &self.image {
             let u = ImageUniform {
-                size: *size,
                 viewport: [w as f32, h as f32],
+                gain: self.environment_gain,
+                ..*fixed
             };
             gpu.queue
                 .write_buffer(&self.image_uniform, 0, bytemuck::bytes_of(&u));
@@ -558,8 +670,12 @@ impl Renderer {
                 multiview_mask: None,
             });
             match &self.image {
-                Some((group, _)) => {
-                    pass.set_pipeline(&self.image_pipeline);
+                Some((group, _, env, _)) => {
+                    pass.set_pipeline(if *env {
+                        &self.image_env_pipeline
+                    } else {
+                        &self.image_pipeline
+                    });
                     pass.set_bind_group(0, group, &[]);
                 }
                 None => pass.set_pipeline(&self.background),

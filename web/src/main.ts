@@ -67,6 +67,10 @@ const ui = {
     isco: $("stat-isco"),
     photon: $("stat-photon"),
     samples: $("stat-samples"),
+    prec: $("stat-prec"),
+    precOrbit: $("stat-prec-orbit"),
+    merges: $("stat-merges"),
+    sep: $("stat-sep"),
   },
   perf: {
     adapter: $("perf-adapter"),
@@ -143,6 +147,17 @@ interface ParamSpec {
   choices: string[];
 }
 
+/** `App.precession`: angles in arcminutes per orbit, null until known. */
+interface Precession {
+  pair: [string, string];
+  last: number | null;
+  mean: number | null;
+  predicted: number | null;
+  orbits: number;
+  a: number | null;
+  e: number | null;
+}
+
 interface Radii {
   horizon: number;
   isco: number;
@@ -189,6 +204,16 @@ async function main() {
     urlError = `Link not loaded: ${errorText(e)}`;
   }
 
+  /** Rows that only some scenes have, shown once they have a value. */
+  const showOptional = () => {
+    const toggle = (attr: string, show: boolean) => {
+      for (const el of document.querySelectorAll<HTMLElement>(`[${attr}]`)) el.hidden = !show;
+    };
+    toggle("data-prec", app.precession !== undefined);
+    toggle("data-merge", app.merges > 0);
+    toggle("data-sep", app.black_hole_separation !== undefined);
+  };
+
   const plot = new EnergyPlot($<HTMLCanvasElement>("energy-plot"), $("plot-tooltip"));
 
   // ---- menus ----
@@ -203,10 +228,16 @@ async function main() {
     const watch = app.watch_e !== undefined;
     for (const el of document.querySelectorAll<HTMLElement>("[data-few]")) el.hidden = !app.is_few_body;
     for (const el of document.querySelectorAll<HTMLElement>("[data-gpu]")) el.hidden = !app.is_gpu;
-    for (const el of document.querySelectorAll<HTMLElement>("[data-sim]")) el.hidden = hole;
+    // A black hole with a live backdrop still has a simulation clock.
+    for (const el of document.querySelectorAll<HTMLElement>("[data-sim]")) el.hidden = hole && !app.has_backdrop;
+    showOptional();
     for (const el of document.querySelectorAll<HTMLElement>("[data-bh]")) el.hidden = !hole;
     for (const el of document.querySelectorAll<HTMLElement>("[data-gpu-compute]")) el.hidden = !app.is_gpu && !hole;
-    ui.perf.simLabel.textContent = hole ? "ray tracing (gpu)" : "simulation (gpu)";
+    ui.perf.simLabel.textContent = hole
+      ? app.has_backdrop
+        ? "tracing / backdrop (gpu)"
+        : "ray tracing (gpu)"
+      : "simulation (gpu)";
     ui.icLegend.textContent = hole ? "black hole and view" : "initial conditions";
     for (const el of document.querySelectorAll<HTMLElement>("[data-watch]")) el.hidden = !watch;
     // Restricted encounters: test particles feel only a few point masses, whose
@@ -592,14 +623,28 @@ async function main() {
         ui.stat.photon.textContent = `${r.photon_prograde.toFixed(2)}, ${r.photon_retrograde.toFixed(2)} M`;
         const done = app.samples >= app.max_samples;
         ui.stat.samples.textContent = done ? `${app.max_samples} (done)` : `${app.samples} of ${app.max_samples}`;
-        ui.perf.sim.textContent = done ? "idle" : fmtMs(app.sim_time_ms);
+        // Once converged only the backdrop (if any) still computes.
+        ui.perf.sim.textContent = done && !app.has_backdrop ? "idle" : fmtMs(app.sim_time_ms);
         // The camera moves inclination and distance: keep the sliders and
         // the shareable link in step.
         syncParams();
         const query = `?${app.scenario_query}`;
         if (query !== location.search) writeUrl(app);
       }
-      ui.stat.time.textContent = formatTime(app.time);
+      const unit = app.time_unit;
+      ui.stat.time.textContent = unit ? `${formatTime(app.time)} ${unit}` : formatTime(app.time);
+      showOptional();
+      const precession = app.precession;
+      if (precession !== undefined) {
+        const p: Precession = JSON.parse(precession);
+        const arcmin = (x: number | null) => (x === null ? "…" : `${x.toFixed(2)}′`);
+        const gr = p.predicted === null ? "" : ` (GR ${arcmin(p.predicted)})`;
+        ui.stat.prec.textContent = p.orbits === 0 ? `measuring…${gr}` : `${arcmin(p.mean)} / orbit${gr}, ${p.orbits} orbit${p.orbits === 1 ? "" : "s"}`;
+        ui.stat.precOrbit.textContent = p.a === null || p.e === null ? "merged" : `${p.a.toPrecision(4)}, ${p.e.toFixed(4)}`;
+      }
+      ui.stat.merges.textContent = String(app.merges);
+      const sep = app.black_hole_separation;
+      if (sep !== undefined) ui.stat.sep.textContent = sep.toPrecision(3);
       ui.stat.energy.textContent = fmtExp(app.energy_error);
       if (app.is_few_body) {
         ui.stat.steps.textContent = app.capped ? `${app.steps_last_frame} (capped)` : String(app.steps_last_frame);
@@ -612,12 +657,12 @@ async function main() {
           ui.stat.watchEmax.textContent = maxWatchE.toFixed(3);
           ui.stat.watchInc.textContent = `${inc.toFixed(1)}°`;
         }
-      } else if (app.is_gpu) {
+      } else if (app.is_gpu || app.has_backdrop) {
         ui.stat.steps.textContent = (stepSum / frames).toFixed(1);
         ui.stat.steps.classList.remove("warn");
         const q = app.virial_ratio;
         ui.stat.virial.textContent = q === undefined ? "…" : q.toFixed(3);
-        ui.perf.sim.textContent = fmtMs(app.sim_time_ms);
+        if (app.is_gpu) ui.perf.sim.textContent = fmtMs(app.sim_time_ms);
       }
       frames = 0;
       cpuSum = 0;

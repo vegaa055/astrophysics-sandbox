@@ -5,7 +5,7 @@ light bending around a Kerr black hole. Physics in Rust (compiled to
 WebAssembly), GPU work in WebGPU through `wgpu`. See [ROADMAP.md](ROADMAP.md)
 for the phase plan.
 
-**Status:** Phase 5 (Kerr black hole lensing). Few-body systems
+**Status:** Phase 6 (bridging dynamics and relativity). Few-body systems
 integrate in f64 on the CPU with orbit trails and a choice of five
 integrators, including Kozai–Lidov and circumbinary-planet demos. Star
 clusters, disk galaxies with live dark halos, restricted (Toomre & Toomre)
@@ -16,7 +16,11 @@ are drawn straight from the simulation's buffers through an HDR pipeline
 with bloom and tone mapping. Spinning (Kerr) black holes with thin
 accretion disks are ray traced on the GPU, one null geodesic per pixel, with
 gravitational lensing, the photon shadow, Doppler beaming and redshift.
-Every run is described by a scenario (scene, seed and changed settings)
+The two halves meet in Phase 6: post-Newtonian gravity (1PN precession,
+2.5PN radiation reaction, mergers) for the S-stars around Sgr A* and an
+inspiralling black hole binary; black holes in GPU galaxy mergers and a
+pseudo-Newtonian hole that tidally disrupts a star; and a live galaxy
+merger seen through a Kerr black hole. Every run is described by a scenario (scene, seed and changed settings)
 that can be saved as JSON or shared as a link.
 
 ## Layout
@@ -26,12 +30,15 @@ crates/
   sim-core/   pure f64 physics: forces, integrators, diagnostics, Kepler orbits, presets,
               initial conditions (Plummer, Hernquist via Eddington inversion, exponential
               disks, composite galaxies, encounter orbits); Kerr metric, ISCO, shadow,
-              Novikov–Thorne disk and the reference geodesic tracer
+              Novikov–Thorne disk and the reference geodesic tracer; post-Newtonian forces
+              (EIH 1PN, 2.5PN radiation reaction), mergers and apsidal precession
   sim-gpu/    f32 GPU compute: tiled O(N²) gravity, Barnes–Hut tree (Morton keys, radix
               sort, Karras radix tree, group walk), leapfrog, on-GPU energy reduction;
-              progressive Kerr ray tracer
+              progressive Kerr ray tracer (geodesic or thin lens); a Paczyński–Wiita
+              central mass that swallows particles
   render/     wgpu renderer shared by web and native: camera, sprites, trails, ray-traced
-              images, HDR, bloom, tone mapping, GPU timer
+              images, environment cube maps seen through a lens, HDR, bloom, tone
+              mapping, GPU timer
   scene/      glue: runs a CPU preset, a GPU scene or a black hole, samples trails, drives
               each frame, scenarios (JSON / URL), picking and camera follow
   web/        wasm-bindgen glue exposing an `App` class to TypeScript (wasm32 only)
@@ -67,14 +74,19 @@ camera is the observer: drag up and down to change the inclination, scroll
 to change the distance; sliders set the spin (−0.998 to 0.998), field of
 view, disk size, temperature and brightness, and the sky (stars, a
 coordinate grid that shows the lensing map, or none). The image refines
-progressively and shows the samples per pixel so far. Exposure, bloom,
+progressively and shows the samples per pixel so far; light bending can be
+switched between full geodesics and the thin-lens approximation. Relativistic
+few-body scenes add the gravity (Newtonian, 1PN, 1PN + 2.5PN) and a "speed
+of light ×" slider, and show the measured pericenter shift per orbit next to
+the GR prediction, the pair's a and e, and mergers. Exposure, bloom,
 dark-matter brightness and tone mapping (AgX, ACES, none) apply to every
 scene.
 
 The URL always holds the current scenario, e.g.
 `?scene=merger&seed=42&n=1048576&p.pericenter=2`,
 `?scene=galaxy&seed=1&n=262144&solver=tree&theta=0.7` or
-`?scene=binary&integrator=rk4` or `?scene=kerr&p.spin=0.5&p.inclination=60`;
+`?scene=binary&integrator=rk4`, `?scene=kerr&p.spin=0.5&p.inclination=60` or
+`?scene=s-stars&p.light_speed=0.2`;
 **Copy link** copies it, **Save** downloads
 it as JSON and **Load…** opens a saved file. A scenario lists only what
 differs from the scene's defaults, and the same scenario gives the same
@@ -229,6 +241,64 @@ matching numerical quadrature to 10⁻⁴ and the Newtonian 3/(8πr³) far out.
 `crates/sim-gpu/tests/kerr.rs` traces four views on the GPU and with the
 f64 tracer: at least 99.97% of pixels end in the same place (horizon, sky
 or disk), and disk radius and redshift agree to a median of 2×10⁻⁵.
+
+Relativity in the N-body scenes (Phase 6):
+
+- **Post-Newtonian forces** (`sim_core::pn`, CPU, f64): the
+  Einstein–Infeld–Hoffmann 1PN acceleration (harmonic gauge) for every
+  pair, plus the 2.5PN radiation-reaction term of each pair (Blanchet 2014,
+  eq. 219). The 1PN energy (from the EIH Lagrangian) and momentum are what
+  the diagnostics conserve. Velocity-dependent forces are handled by
+  predicting the velocity at the end of the drift (leapfrog, Verlet), at
+  each stage (RK4) and in Hermite's predictor. Pairs closer than 6 G(m₁ +
+  m₂)/c², where the PN series fails, merge into one body, conserving mass
+  and 1PN momentum. Apsidal precession is measured from the Runge–Lenz
+  vector at successive apocenters.
+- `s-stars` (AU, yr, M☉): Sgr A* (4.261×10⁶ M☉) and eight S-stars on their
+  measured orbits (GRAVITY 2020 for S2, Gillessen et al. 2017 for the rest),
+  seen as from Earth. With 1PN gravity S2 advances by 12.17′, 12.16′, 12.11′
+  over three orbits, against 6πGM/(c²a(1 − e²)) = 12.16′ (GRAVITY 2020 measured
+  1.10 ± 0.19 times the GR value).
+- `bbh`: two black holes (0.6, 0.4) with c lowered to 7: the 1PN rosette,
+  then 2.5PN circularisation and inspiral along the Peters (1964) track, and
+  a merger at t ≈ 200. |ΔE/E₀| and |ΔL| then measure what the waves carry
+  away.
+- `smbh-merger` (GPU): the galaxy merger with a black hole (5% of the disk
+  mass by default) at the center of each galaxy. Dynamical friction sinks
+  them to the center of the remnant, where they pair up and stall near the
+  softening length; their separation is shown.
+- `tde` (GPU): a self-gravitating star (16k particles) on a parabolic orbit
+  past a hole 1000 times heavier, with pericenter at the tidal radius. The
+  hole is a fixed Paczyński–Wiita (1980) potential −GM/(r − r_s) (or
+  Newtonian), which reproduces the ISCO and marginally bound orbits, and
+  swallows particles within 2 r_s. Half the debris escapes; the bound half
+  returns from t ≈ 70 and, with Paczyński–Wiita, precesses so the stream
+  crosses itself.
+- `lensed-merger` (black hole): a live 32k-particle galaxy merger behind
+  a Kerr hole (a = 0.9, observer at 100 M). Each frame the merger is drawn
+  into a 512² environment cube map around the hole, with mips. The tracer
+  stores, per pixel, the mean escape direction of its rays and their
+  footprint on the sky, and the image looks the cube up there with a
+  matching mip level. Once the ray directions have converged (64 samples),
+  lensing the moving galaxies costs one texture lookup per pixel. Dragging
+  sideways moves the hole off the line of sight.
+- **Thin lens:** α = (2M/b)(1 + cos θ) for a ray leaving the observer at
+  angle θ from the hole (the full 4M/b far from it, half when it starts at
+  closest approach), captured when b < √27 M in front of the observer.
+
+Phase 6 tests: the EIH acceleration reduces to the Schwarzschild test-particle
+1PN limit; its energy and momentum errors fall as c⁻⁴ (×16 when c doubles);
+a binary precesses by the 1PN rate; the 2.5PN energy loss matches Peters &
+Mathews and the orbit follows the Peters a(e) track (invariant to 10⁻⁴); the
+S2 test above; `bbh` merges with mass conserved and a remnant drifting below
+0.005c; elements → state vectors round-trip; on the GPU, a Paczyński–Wiita
+mass keeps circular orbits circular and swallows plunging particles; the
+environment cube map puts a particle in direction d where a cube sampler
+reads d (all six faces, `crates/render/tests/env.rs`); and far from the hole
+the thin lens matches the geodesics with an error times b² below the size of
+the terms it neglects (15π/4 + 4a, measured 13.8 at a = 0 and 19.2 M² at
+a = 0.9), disagreeing only on the edge of the (shifted, flattened) Kerr
+shadow.
 
 | Integrator | Order | Symplectic | Step |
 |---|---|---|---|

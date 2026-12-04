@@ -68,7 +68,7 @@ fn forces_and_energies_match_the_f64_cpu_reference() {
 
     let sys = System::new(p.clone()).with_softening(EPS);
     let mut acc = vec![DVec3::ZERO; p.len()];
-    sys.accelerations(&p.pos, &mut acc);
+    sys.accelerations(&p.pos, &p.vel, &mut acc);
 
     // Errors relative to the RMS acceleration, so particles near the centre
     // (where the net force nearly cancels) don't dominate.
@@ -417,4 +417,40 @@ fn switching_solver_recomputes_forces() {
         None
     );
     assert!((nb.time() - 0.15).abs() < 1e-6, "t = {}", nb.time());
+}
+
+/// A fixed Paczyński–Wiita point mass: a test particle on a circular orbit
+/// (v² = GM r / (r − r_s)²) stays on it, and one released at rest inside
+/// the capture radius 2 r_s is swallowed.
+#[test]
+fn central_mass_keeps_circular_orbits_and_swallows_plungers() {
+    use sim_gpu::CentralMass;
+    let (device, queue) = gpu_or_skip!();
+    let (m, r_s, r): (f64, f64, f64) = (1.0, 0.2, 3.0);
+    let mut p = sim_core::Particles::default();
+    let v = (m * r).sqrt() / (r - r_s);
+    p.push(0.0, DVec3::new(r, 0.0, 0.0), DVec3::new(0.0, v, 0.0));
+    p.push(0.0, DVec3::new(0.0, 0.3, 0.0), DVec3::ZERO);
+    let params = NBodyParams {
+        central: CentralMass {
+            mass: m as f32,
+            r_s: r_s as f32,
+        },
+        ..NBodyParams::direct(2e-3, 1e-3)
+    };
+    let tags = [0.5, 0.5];
+    let mut nb = GpuNBody::new(&device, &p, Some(&tags), params);
+    let period = std::f64::consts::TAU * r / v;
+    let steps = (2.0 * period / 2e-3) as u32;
+    run(&mut nb, &device, &queue, 0);
+    run(&mut nb, &device, &queue, steps);
+    let state = nb.read_state_blocking(&device, &queue);
+    let [x, y, z, _] = state.pos[0];
+    let radius = ((x * x + y * y + z * z) as f64).sqrt();
+    assert!(
+        (radius - r).abs() < 2e-3,
+        "circular orbit drifted to r = {radius}"
+    );
+    assert_eq!(state.vel[1][3], -2.0, "plunging particle not swallowed");
+    assert_eq!(state.pos[1], [0.0; 4]);
 }

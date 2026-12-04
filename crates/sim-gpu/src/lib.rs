@@ -23,7 +23,7 @@ use wgpu::util::DeviceExt;
 
 pub mod kerr;
 mod tree;
-pub use kerr::{GpuHit, KerrTracer, KerrView, Sky, TracerSettings};
+pub use kerr::{GpuHit, KerrTracer, KerrView, Lens, Sky, TracerSettings};
 pub use tree::{MAX_TREE_PARTICLES, TreeStats};
 use tree::{Tree, TreeUniform};
 
@@ -41,6 +41,19 @@ pub enum Solver {
     Tree { theta: f32 },
 }
 
+/// A fixed point mass at the origin (a black hole far heavier than the
+/// particles) pulling on every particle with the Paczyński & Wiita (1980)
+/// pseudo-Newtonian potential Φ = −GM / (r − r_s), r_s = 2GM/c². It is
+/// Newtonian far away, but like the Schwarzschild metric it has its
+/// innermost stable circular orbit at 3 r_s and its marginally bound orbit
+/// at 2 r_s, and orbits near the hole precess. Particles inside 2 r_s are
+/// swallowed. `r_s = 0` gives a plain (softened) Newtonian point mass.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct CentralMass {
+    pub mass: f32,
+    pub r_s: f32,
+}
+
 /// Integration parameters, in the simulation's units.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NBodyParams {
@@ -49,6 +62,8 @@ pub struct NBodyParams {
     pub softening: f32,
     pub g: f32,
     pub solver: Solver,
+    /// External point mass at the origin (mass 0: none).
+    pub central: CentralMass,
 }
 
 impl NBodyParams {
@@ -59,6 +74,7 @@ impl NBodyParams {
             softening,
             g: 1.0,
             solver: Solver::Direct,
+            central: CentralMass::default(),
         }
     }
 }
@@ -71,7 +87,9 @@ struct ParamsUniform {
     eps2: f32,
     g: f32,
     n_src: u32,
-    _pad: [u32; 3],
+    ext_mass: f32,
+    ext_rs: f32,
+    _pad: u32,
 }
 
 /// Global quantities reduced on the GPU (summed in f32).
@@ -378,7 +396,9 @@ impl GpuNBody {
             eps2: p.softening * p.softening,
             g: p.g,
             n_src,
-            _pad: [0; 3],
+            ext_mass: p.central.mass,
+            ext_rs: p.central.r_s,
+            _pad: 0,
         }
     }
 
@@ -411,7 +431,11 @@ impl GpuNBody {
         assert!(params.softening > 0.0, "GPU gravity needs softening > 0");
         let params = Self::usable(params, self.n);
         let old = self.params;
-        if params.softening != old.softening || params.g != old.g || params.solver != old.solver {
+        if params.softening != old.softening
+            || params.g != old.g
+            || params.solver != old.solver
+            || params.central != old.central
+        {
             self.forces_ready = false;
             self.baseline = None;
         }

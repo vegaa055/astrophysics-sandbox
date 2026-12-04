@@ -213,7 +213,11 @@ fn cluster_conserves_momentum_and_center_of_mass() {
 
 #[test]
 fn every_preset_runs_and_conserves_energy() {
-    for preset in presets::PRESETS {
+    // Radiation reaction drains energy on purpose.
+    let conservative = presets::PRESETS
+        .iter()
+        .filter(|p| !p.relativity.is_some_and(|r| r.pn25));
+    for preset in conservative {
         let mut sim = preset.simulation();
         // A few seconds of playback at the preset's speed.
         let r = sim.advance(3.0 * preset.speed, 2_000_000);
@@ -349,4 +353,123 @@ fn circumbinary_stability_limit() {
         outer_dev < 0.1,
         "outer planet's orbit changed by {outer_dev}"
     );
+}
+
+/// S2 around Sgr A*: with 1PN gravity its pericenter advances 12.1′ per
+/// orbit (GRAVITY Collaboration 2020), the Schwarzschild value
+/// 6πGM/(c²a(1 − e²)); with Newtonian gravity it stays put (the other
+/// S-stars perturb it by far less than 1% of that).
+#[test]
+fn s2_pericenter_advances_by_the_schwarzschild_precession() {
+    use sim_core::pn::precession_per_orbit;
+    let preset = presets::find("s-stars").unwrap();
+    let a = 0.125058 * presets::AU_PER_ARCSEC;
+    let gm = presets::G_ASTRO * (presets::SGR_A_MASS + 13.6);
+    let want = precession_per_orbit(gm, presets::C_AU_PER_YEAR, a, 0.884649);
+    let arcmin = want.to_degrees() * 60.0;
+    assert!((arcmin - 12.1).abs() < 0.1, "prediction {arcmin}′");
+
+    let measure = |relativistic: bool| {
+        let mut sim = preset.simulation();
+        if !relativistic {
+            sim.set_relativity(None);
+        }
+        while sim.apsides().unwrap().shifts.len() < 3 {
+            sim.step();
+        }
+        sim.apsides().unwrap().mean_shift().unwrap()
+    };
+    let got = measure(true);
+    assert!(
+        ((got - want) / want).abs() < 0.01,
+        "S2: {}′ per orbit vs {arcmin}′",
+        got.to_degrees() * 60.0
+    );
+    let newton = measure(false);
+    assert!(
+        newton.abs() < 0.01 * want,
+        "Newtonian S2 precesses {newton} rad/orbit"
+    );
+}
+
+/// Under radiation reaction alone a binary's a and e follow Peters' (1964)
+/// relation a ∝ e^{12/19} (1 + 121/304 e²)^{870/2299} / (1 − e²).
+#[test]
+fn radiation_reaction_circularises_along_the_peters_track() {
+    use sim_core::pn::Relativity;
+    let invariant = |el: Elements| {
+        let e2 = el.e * el.e;
+        el.a * (1.0 - e2)
+            / (el.e.powf(12.0 / 19.0) * (1.0 + 121.0 / 304.0 * e2).powf(870.0 / 2299.0))
+    };
+    let rel = Relativity {
+        pn1: false,
+        ..Relativity::inspiral(7.0)
+    };
+    let mut sim = Simulation::new(
+        System::new(kepler::binary(0.6, 0.4, 1.0, 0.6, 1.0)).with_relativity(rel),
+        IntegratorKind::Hermite,
+        0.01,
+    );
+    sim.track_apsides(Some((0, 1)));
+    let k0 = invariant(Elements::of_pair(&sim.system.particles, 0, 1, 1.0));
+    let mut last = None;
+    loop {
+        let n = sim.apsides().unwrap().passages.len();
+        sim.step();
+        if sim.apsides().unwrap().passages.len() > n {
+            let el = Elements::of_pair(&sim.system.particles, 0, 1, 1.0);
+            if el.a < 0.3 {
+                break;
+            }
+            let k = invariant(el);
+            assert!(
+                ((k - k0) / k0).abs() < 2e-3,
+                "a = {}, e = {}: {k} vs {k0}",
+                el.a,
+                el.e
+            );
+            last = Some(el);
+        }
+    }
+    let el = last.unwrap();
+    assert!(el.e < 0.25, "e only fell to {}", el.e);
+}
+
+/// The black hole binary preset shrinks and merges, conserving mass and
+/// momentum through the merger, its orbit a rosette.
+#[test]
+fn black_hole_binary_inspirals_and_merges() {
+    let preset = presets::find("bbh").unwrap();
+    let mut sim = preset.simulation();
+    let (m0, p0) = (
+        sim.system.particles.total_mass(),
+        sim.system.particles.momentum(),
+    );
+    let e0 = Elements::of_pair(&sim.system.particles, 0, 1, 1.0);
+    // Elements at the last apocenter before the merger.
+    let mut late = e0;
+    while sim.merges().is_empty() {
+        assert!(
+            sim.system.time < 400.0,
+            "no merger by t = {}",
+            sim.system.time
+        );
+        let n = sim.apsides().unwrap().passages.len();
+        let before = Elements::of_pair(&sim.system.particles, 0, 1, 1.0);
+        sim.step();
+        if sim.apsides().unwrap().passages.len() > n {
+            late = before;
+        }
+    }
+    assert!(late.a < 0.3 * e0.a, "a: {} → {}", e0.a, late.a);
+    assert_eq!(sim.system.len(), 1);
+    let p = &sim.system.particles;
+    assert!((p.total_mass() - m0).abs() < 1e-12);
+    // The 1PN momentum is conserved only to O(v⁴/c⁴), which near the
+    // merger (v ≈ c/3 here) leaves the remnant drifting slowly.
+    let drift = (p.momentum() - p0).length() / p.total_mass();
+    assert!(drift < 0.005 * presets::BBH_C, "remnant moves at {drift}");
+    let shifts = &sim.apsides().unwrap().shifts;
+    assert!(shifts.len() >= 5 && shifts[0] > 0.3, "rosette: {shifts:?}");
 }

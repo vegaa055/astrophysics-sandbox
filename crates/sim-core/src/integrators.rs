@@ -10,6 +10,11 @@
 //!
 //! Leapfrog KDK and velocity Verlet are the same map written two ways; both
 //! are kept so the equivalence can be shown (and tested).
+//!
+//! With post-Newtonian terms the forces depend on velocities. The
+//! kick–drift integrators then evaluate the closing kick's forces at a
+//! predicted velocity (v + a h/2), which keeps them second order but no
+//! longer exactly symplectic; RK4 and Hermite take velocities in their stride.
 
 use glam::DVec3;
 
@@ -101,6 +106,10 @@ impl IntegratorKind {
 #[derive(Default)]
 struct AccCache {
     acc: Vec<DVec3>,
+    /// Predicted velocities for velocity-dependent forces.
+    vel: Vec<DVec3>,
+    /// Scratch for the next forces.
+    next: Vec<DVec3>,
     valid: bool,
 }
 
@@ -108,8 +117,23 @@ impl AccCache {
     fn ensure(&mut self, sys: &System) {
         if !self.valid || self.acc.len() != sys.len() {
             self.acc.resize(sys.len(), DVec3::ZERO);
-            sys.accelerations(&sys.particles.pos, &mut self.acc);
+            sys.accelerations(&sys.particles.pos, &sys.particles.vel, &mut self.acc);
             self.valid = true;
+        }
+    }
+
+    /// Forces at the current positions into `out`, for velocity-dependent
+    /// forces at velocities predicted as v + `dt` a with the cached a.
+    fn forces_after_drift(&mut self, sys: &System, dt: f64, out: &mut Vec<DVec3>) {
+        let p = &sys.particles;
+        out.resize(p.len(), DVec3::ZERO);
+        if sys.velocity_dependent() {
+            self.vel.clear();
+            self.vel
+                .extend((0..p.len()).map(|i| p.vel[i] + dt * self.acc[i]));
+            sys.accelerations(&p.pos, &self.vel, out);
+        } else {
+            sys.accelerations(&p.pos, &p.vel, out);
         }
     }
 
@@ -122,7 +146,10 @@ impl AccCache {
             p.vel[i] += half * self.acc[i];
             p.pos[i] += h * p.vel[i];
         }
-        sys.accelerations(&sys.particles.pos, &mut self.acc);
+        let mut next = std::mem::take(&mut self.next);
+        self.forces_after_drift(sys, half, &mut next);
+        std::mem::swap(&mut self.acc, &mut next);
+        self.next = next;
         let p = &mut sys.particles;
         for i in 0..p.len() {
             p.vel[i] += half * self.acc[i];
@@ -194,8 +221,10 @@ impl Integrator for VelocityVerlet {
         for i in 0..p.len() {
             p.pos[i] += h * p.vel[i] + (0.5 * h * h) * a[i];
         }
-        self.next.resize(sys.len(), DVec3::ZERO);
-        sys.accelerations(&sys.particles.pos, &mut self.next);
+        let mut next = std::mem::take(&mut self.next);
+        self.cache.forces_after_drift(sys, h, &mut next);
+        self.next = next;
+        let a = &self.cache.acc;
         let p = &mut sys.particles;
         for i in 0..p.len() {
             p.vel[i] += (0.5 * h) * (a[i] + self.next[i]);
@@ -258,8 +287,8 @@ impl Integrator for Rk4 {
                 self.x[i] = x0[i] + dx;
                 self.k_x[s][i] = v0[i] + dv;
             }
-            let (kv, x) = (&mut self.k_v[s], &self.x);
-            sys.accelerations(x, kv);
+            let (kv, x, v) = (&mut self.k_v[s], &self.x, &self.k_x[s]);
+            sys.accelerations(x, v, kv);
         }
 
         let p = &mut sys.particles;

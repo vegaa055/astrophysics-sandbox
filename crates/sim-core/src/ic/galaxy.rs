@@ -22,6 +22,8 @@ pub enum Population {
     Nucleus,
     /// A massless test particle (restricted encounters).
     Test,
+    /// A central supermassive black hole.
+    BlackHole,
 }
 
 /// A set of particles labelled by population and parent galaxy.
@@ -64,6 +66,21 @@ impl Galaxies {
 
     pub fn is_empty(&self) -> bool {
         self.particles.is_empty()
+    }
+
+    /// Add a black hole of `mass` at rest at the origin (the center of a
+    /// galaxy built in its center-of-mass frame) and follow it as the
+    /// nucleus instead of the central star.
+    pub fn add_central_black_hole(&mut self, mass: f64) {
+        let member = self.member.first().copied().unwrap_or(0);
+        self.nuclei = vec![self.len()];
+        self.push(
+            mass,
+            DVec3::ZERO,
+            DVec3::ZERO,
+            Population::BlackHole,
+            member,
+        );
     }
 }
 
