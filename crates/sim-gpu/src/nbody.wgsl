@@ -26,7 +26,8 @@ struct Params {
     n_src: u32,
     ext_mass: f32,
     ext_rs: f32,
-    _pad0: u32,
+    // Fixed-point units per unit of mass in the mass profile (2³⁰ / M).
+    profile_scale: f32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -37,6 +38,9 @@ struct Params {
 @group(0) @binding(4) var<storage, read_write> partials: array<vec4<f32>>;
 // Final sums, same layout as one pair of partials.
 @group(0) @binding(5) var<storage, read_write> sums: array<vec4<f32>>;
+// Mass in logarithmic shells about the origin (see mass_profile), in
+// fixed point so it can be summed with atomics.
+@group(0) @binding(6) var<storage, read_write> profile: array<atomic<u32>>;
 
 const WG: u32 = 256u;
 const SWALLOWED: f32 = -2.0;
@@ -203,4 +207,28 @@ fn reduce_final(@builtin(local_invocation_id) lid: vec3<u32>) {
         sums[0] = red_a[0];
         sums[1] = red_b[0];
     }
+}
+
+// ---- mass profile: mass in shells of radius r about the origin, with
+// PROFILE_PER_OCTAVE bins per factor of 2 from 2^PROFILE_MIN_LOG2 up. The
+// innermost bin also holds everything inside, the outermost everything
+// beyond. Cleared before each measurement.
+
+const PROFILE_BINS: u32 = 128u;
+const PROFILE_PER_OCTAVE: f32 = 8.0;
+const PROFILE_MIN_LOG2: f32 = -8.0;
+
+@compute @workgroup_size(WG)
+fn mass_profile(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let i = gid.x;
+    if (i >= params.n) {
+        return;
+    }
+    let p = pos[i];
+    if (p.w <= 0.0 || vel[i].w == SWALLOWED) {
+        return;
+    }
+    let r = max(length(p.xyz), 1e-30);
+    let b = clamp((log2(r) - PROFILE_MIN_LOG2) * PROFILE_PER_OCTAVE, 0.0, f32(PROFILE_BINS - 1u));
+    atomicAdd(&profile[u32(b)], u32(round(p.w * params.profile_scale)));
 }

@@ -4,7 +4,7 @@
 
 #[cfg(target_arch = "wasm32")]
 mod app {
-    use render::{Gpu, Renderer, ToneMap, wgpu};
+    use render::{Gpu, Palette, Renderer, ToneMap, wgpu};
     use scene::{Scenario, Scene, Solver, SolverChoice};
     use sim_core::IntegratorKind;
     use wasm_bindgen::prelude::*;
@@ -35,6 +35,21 @@ mod app {
         gpu: Gpu,
         renderer: Renderer,
         scene: Scene,
+        reduced_motion: bool,
+    }
+
+    /// Sgr A*: GRAVITY (2022) mass and distance.
+    const SGR_A: (f64, f64) = (4.261e6, 8.277e3);
+    /// M87*: EHT (2019) mass and distance (stellar dynamics, Gebhardt et al. 2011).
+    const M87: (f64, f64) = (6.5e9, 16.8e6);
+
+    /// GM/c² of a hole of `msun` solar masses seen from `pc` parsecs, in
+    /// microarcseconds.
+    fn gravitational_angle_uas((msun, pc): (f64, f64)) -> f64 {
+        const GM_SUN_OVER_C2_M: f64 = 1476.625;
+        const PARSEC_M: f64 = 3.085_677_581e16;
+        let rad = msun * GM_SUN_OVER_C2_M / (pc * PARSEC_M);
+        rad.to_degrees() * 3600.0 * 1e6
     }
 
     #[wasm_bindgen]
@@ -73,6 +88,7 @@ mod app {
                 gpu,
                 renderer,
                 scene,
+                reduced_motion: false,
             })
         }
 
@@ -137,6 +153,9 @@ mod app {
 
         /// Advance the simulation by `dt` wall-clock seconds and draw a frame.
         pub fn frame(&mut self, dt: f32) {
+            if self.reduced_motion {
+                self.renderer.camera.auto_rotate = 0.0;
+            }
             self.scene
                 .frame(&mut self.renderer, &mut self.gpu, dt as f64);
         }
@@ -161,6 +180,37 @@ mod app {
         }
 
         // ---- look ----
+
+        /// Colour map: "orange-blue" or "viridis".
+        #[wasm_bindgen(getter)]
+        pub fn palette(&self) -> String {
+            self.renderer.palette.id().to_string()
+        }
+
+        #[wasm_bindgen(setter)]
+        pub fn set_palette(&mut self, id: String) {
+            if let Some(p) = Palette::from_id(&id) {
+                self.renderer.palette = p;
+            }
+        }
+
+        /// No automatic camera rotation (prefers-reduced-motion).
+        #[wasm_bindgen(getter)]
+        pub fn reduced_motion(&self) -> bool {
+            self.reduced_motion
+        }
+
+        #[wasm_bindgen(setter)]
+        pub fn set_reduced_motion(&mut self, on: bool) {
+            self.reduced_motion = on;
+        }
+
+        /// Black holes: full-resolution samples per pixel to stop at.
+        pub fn set_ray_samples(&mut self, n: u32) {
+            if let scene::Content::BlackHole(b) = &mut self.scene.content {
+                b.set_max_samples(n);
+            }
+        }
 
         /// Linear exposure before tone mapping.
         #[wasm_bindgen(getter)]
@@ -560,6 +610,54 @@ mod app {
                     "orbits": p.orbits,
                     "a": p.a,
                     "e": p.e,
+                })
+                .to_string(),
+            )
+        }
+
+        /// GPU scenes: mass fractions of `lagrangian`.
+        pub fn lagrangian_fractions() -> Vec<f64> {
+            scene::LAGRANGIAN_FRACTIONS.to_vec()
+        }
+
+        /// GPU scenes: radii about the origin enclosing each of
+        /// `lagrangian_fractions` of the gravitating mass, as of the latest
+        /// readback (at `energy_time`).
+        #[wasm_bindgen(getter)]
+        pub fn lagrangian(&self) -> Option<Vec<f64>> {
+            let (_, e) = self.scene.gpu_run()?.energies()?;
+            Some(e.lagrangian.to_vec())
+        }
+
+        /// Few-body scenes with a main pair: its osculating [a, e].
+        #[wasm_bindgen(getter)]
+        pub fn pair_elements(&self) -> Option<Vec<f64>> {
+            self.scene.pair_elements().map(|(a, e)| vec![a, e])
+        }
+
+        /// Black holes: the shadow seen from far away along the current
+        /// inclination, as JSON `{width, height, shift, diameter}` in M,
+        /// `angle` (angular radius at the observer's distance, degrees; exact
+        /// for a = 0) and `sgr_a`, `m87` (diameter in µas if the hole were
+        /// Sgr A* or M87*).
+        #[wasm_bindgen(getter)]
+        pub fn shadow(&self) -> Option<String> {
+            let b = self.scene.black_hole()?;
+            let p = self.scene.params();
+            let get = |k: &str| p.iter().find(|(s, _)| s.key == k).map(|x| x.1);
+            let (inc, r) = (get("inclination")?, get("distance")?);
+            let s = sim_core::kerr::shadow_size(b.kerr().a, inc.to_radians());
+            let d = s.diameter();
+            let angle = (0.5 * d * (1.0 - 2.0 / r).max(0.0).sqrt() / r)
+                .min(1.0)
+                .asin()
+                .to_degrees();
+            Some(
+                serde_json::json!({
+                    "width": s.width, "height": s.height, "shift": s.shift,
+                    "diameter": d, "angle": angle,
+                    "sgr_a": d * gravitational_angle_uas(SGR_A),
+                    "m87": d * gravitational_angle_uas(M87),
                 })
                 .to_string(),
             )

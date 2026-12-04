@@ -45,6 +45,34 @@ pub enum ColorMode {
     Speed = 1,
 }
 
+/// The colour map of particles, bodies and trails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Palette {
+    /// Orange through warm white to blue (also safe for red–green colour
+    /// blindness: the ends differ in blue–yellow and in lightness).
+    #[default]
+    OrangeBlue = 0,
+    /// Viridis (van der Walt & Smith 2015): perceptually uniform, readable
+    /// with any colour vision deficiency and in greyscale. Its darkest
+    /// fifth is skipped so additive sprites stay visible.
+    Viridis = 1,
+}
+
+impl Palette {
+    pub const ALL: [Self; 2] = [Self::OrangeBlue, Self::Viridis];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::OrangeBlue => "orange-blue",
+            Self::Viridis => "viridis",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|p| p.id() == id)
+    }
+}
+
 /// Particles that live in a GPU simulation's storage buffers:
 /// `pos` holds (x, y, z, mass) and `vel` (vx, vy, vz, tag), as `vec4<f32>`.
 pub struct ParticleSource<'a> {
@@ -99,7 +127,8 @@ pub(crate) struct CameraUniform {
     pub speed_scale: f32,
     pub color_mode: u32,
     pub dark_brightness: f32,
-    pub _pad: [f32; 3],
+    pub palette: u32,
+    pub _pad: [f32; 2],
 }
 
 /// A storage buffer of `PointVertex` and the bind group that exposes it.
@@ -184,6 +213,7 @@ pub struct Renderer {
     /// GPU particles: speed mapped to the hottest colour in `ColorMode::Speed`.
     pub speed_scale: f32,
     pub color_mode: ColorMode,
+    pub palette: Palette,
     /// GPU particles with a negative tag (dark matter): relative
     /// brightness, 0 to hide them.
     pub dark_brightness: f32,
@@ -395,6 +425,7 @@ impl Renderer {
             trail_brightness: 0.6,
             speed_scale: 1.0,
             color_mode: ColorMode::default(),
+            palette: Palette::default(),
             dark_brightness: 0.15,
             post: PostSettings::default(),
             environment_gain: 1.0,
@@ -617,7 +648,8 @@ impl Renderer {
             speed_scale: self.speed_scale.max(1e-6),
             color_mode: self.color_mode as u32,
             dark_brightness: self.dark_brightness,
-            _pad: [0.0; 3],
+            palette: self.palette as u32,
+            _pad: [0.0; 2],
         };
         gpu.queue
             .write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniform));

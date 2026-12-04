@@ -55,6 +55,7 @@ body {
 #panel [data-sim][hidden],
 #panel [data-bh][hidden],
 #panel [data-gpu-compute][hidden],
+#panel [data-pair][hidden],
 #panel fieldset[hidden] {
   display: none;
 }
@@ -230,11 +231,31 @@ dd.warn {
   position: relative;
 }
 
-#energy-plot {
+.plot canvas {
   display: block;
   width: 100%;
   height: 120px;
   cursor: crosshair;
+}
+
+.plot canvas.short {
+  height: 84px;
+}
+
+.legend {
+  display: flex;
+  gap: 12px;
+  margin-bottom: 4px;
+  color: var(--text-secondary);
+}
+
+.legend i {
+  display: inline-block;
+  width: 10px;
+  height: 3px;
+  margin-right: 5px;
+  vertical-align: middle;
+  border-radius: 2px;
 }
 
 .tooltip {
@@ -278,4 +299,301 @@ dd.warn {
 #message.error {
   pointer-events: auto;
   color: #f0c0b0;
+}
+
+/* ---- toolbar, settings ---- */
+
+.toolbar {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 8px;
+}
+
+.toolbar button {
+  flex: 1 1 auto;
+  padding: 3px 4px;
+}
+
+.toolbar button[aria-expanded="true"] {
+  border-color: #338ced;
+}
+
+.row.check {
+  align-items: flex-start;
+}
+
+.row.check > span {
+  flex: 1;
+}
+
+.row.check input {
+  margin: 1px 0 0;
+  accent-color: #338ced;
+}
+
+.row .unit {
+  flex: 0 0 24px;
+  color: var(--text-secondary);
+}
+
+/* ---- explain panel ---- */
+
+#explain {
+  position: fixed;
+  top: 12px;
+  right: 12px;
+  width: 340px;
+  max-height: calc(100vh - 24px);
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 10px 14px 12px;
+  background: rgb(10 12 20 / 0.82);
+  border: 1px solid rgb(255 255 255 / 0.08);
+  border-radius: 6px;
+  backdrop-filter: blur(6px);
+  line-height: 1.5;
+}
+
+#explain[hidden] {
+  display: none;
+}
+
+#explain h3 {
+  margin: 10px 0 2px;
+  font-size: inherit;
+  color: var(--text-primary);
+}
+
+#explain p,
+#explain ul {
+  margin: 2px 0;
+  color: #b4bccb;
+}
+
+#explain ul {
+  padding-left: 16px;
+}
+
+#explain .refs li {
+  color: var(--text-secondary);
+}
+
+/* ---- dialogs ---- */
+
+dialog {
+  max-width: min(960px, calc(100vw - 32px));
+  max-height: calc(100vh - 48px);
+  box-sizing: border-box;
+  padding: 12px 16px 16px;
+  color: inherit;
+  background: #0b0d15;
+  border: 1px solid var(--control-border);
+  border-radius: 8px;
+}
+
+dialog::backdrop {
+  background: rgb(0 0 0 / 0.55);
+}
+
+dialog h2 {
+  margin: 0;
+  font-size: 14px;
+}
+
+dialog .title {
+  margin-bottom: 8px;
+}
+
+dialog .note {
+  max-width: 44ch;
+  color: var(--text-secondary);
+  line-height: 1.5;
+}
+
+#record {
+  width: 360px;
+  /* Low in the window, so the view stays visible while recording. */
+  margin-bottom: 24px;
+}
+
+#record::backdrop {
+  background: transparent;
+}
+
+#record .row > span:first-child {
+  flex-basis: 84px;
+}
+
+#rec-bar {
+  width: 100%;
+  accent-color: #338ced;
+}
+
+#rec-progress .buttons {
+  align-items: center;
+  justify-content: space-between;
+}
+
+#rec-status {
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.help-columns {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 32px;
+}
+
+.keys {
+  margin: 0;
+  gap: 4px 16px;
+}
+
+.keys dd {
+  text-align: left;
+}
+
+kbd {
+  display: inline-block;
+  min-width: 1.4em;
+  padding: 0 4px;
+  text-align: center;
+  color: var(--text-primary);
+  background: var(--control-bg);
+  border: 1px solid var(--control-border);
+  border-radius: 3px;
+}
+
+/* ---- gallery ---- */
+
+#gallery {
+  width: 960px;
+}
+
+#gallery h3 {
+  margin: 12px 0 6px;
+  font-size: inherit;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 0 0 8px;
+  overflow: hidden;
+  text-align: left;
+  line-height: 1.4;
+  background: #11141e;
+  border-radius: 6px;
+}
+
+.card[aria-current="true"] {
+  border-color: #338ced;
+}
+
+.card .thumb {
+  display: block;
+  width: 100%;
+  aspect-ratio: 16 / 10;
+  object-fit: cover;
+  background: radial-gradient(circle at 50% 50%, #1a2033, #05060a 70%);
+}
+
+.card strong,
+.card span {
+  padding: 0 8px;
+}
+
+.card strong {
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.card span {
+  color: var(--text-secondary);
+}
+
+/* ---- notices over the view ---- */
+
+#toast {
+  position: fixed;
+  left: 50%;
+  bottom: 18px;
+  transform: translateX(-50%);
+  max-width: calc(100vw - 32px);
+  padding: 6px 12px;
+  color: var(--text-primary);
+  background: rgb(20 24 36 / 0.92);
+  border: 1px solid var(--control-border);
+  border-radius: 4px;
+}
+
+#toast[hidden] {
+  display: none;
+}
+
+/* ---- small screens: the panel becomes a bottom sheet ---- */
+
+@media (max-width: 640px) {
+  #panel {
+    top: auto;
+    bottom: 0;
+    left: 0;
+    width: 100%;
+    max-height: 46vh;
+    border-radius: 10px 10px 0 0;
+    border-bottom: none;
+  }
+
+  #explain {
+    top: 0;
+    right: 0;
+    left: 0;
+    width: auto;
+    max-height: 50vh;
+    border-radius: 0 0 10px 10px;
+  }
+
+  #toast {
+    bottom: calc(46vh + 12px);
+  }
+
+  .hint {
+    display: none;
+  }
+}
+
+/* ---- touch: larger targets ---- */
+
+@media (pointer: coarse) {
+  button,
+  select,
+  input[type="number"] {
+    min-height: 36px;
+  }
+
+  .row input[type="range"] {
+    height: 28px;
+  }
+
+  .row.check input {
+    width: 22px;
+    height: 22px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    scroll-behavior: auto !important;
+    transition: none !important;
+  }
 }

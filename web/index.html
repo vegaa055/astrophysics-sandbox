@@ -11,10 +11,17 @@
 
     <aside id="panel" hidden>
       <div class="title">
-        <span>Astrophysics Sandbox <span class="phase">phase 6</span></span>
-        <button id="collapse" type="button" aria-expanded="true" aria-controls="panel-body" title="Hide panel">–</button>
+        <span>Astrophysics Sandbox <span class="phase">phase 7</span></span>
+        <button id="collapse" type="button" aria-expanded="true" aria-controls="panel-body" title="Hide panel (P)">–</button>
       </div>
       <div id="panel-body">
+        <div class="toolbar" role="toolbar" aria-label="Views and capture">
+          <button id="open-gallery" type="button" title="Browse all scenes (G)">Gallery</button>
+          <button id="open-explain" type="button" aria-expanded="false" aria-controls="explain" title="What am I looking at? (E)">Explain</button>
+          <button id="snapshot" type="button" title="Save a PNG of the view (S)">PNG</button>
+          <button id="open-record" type="button" title="Record a video (V)">Video</button>
+          <button id="open-help" type="button" title="Keyboard and touch controls (H)" aria-label="Help">?</button>
+        </div>
         <label class="row">
           <span>scene</span>
           <select id="scene"></select>
@@ -105,6 +112,11 @@
           <dt data-bh title="Outer event horizon r₊ = M + √(M² − a²)">horizon r₊</dt><dd data-bh id="stat-horizon">–</dd>
           <dt data-bh title="Innermost stable circular orbit (Bardeen, Press &amp; Teukolsky 1972): the disk's inner edge">ISCO</dt><dd data-bh id="stat-isco">–</dd>
           <dt data-bh title="Circular photon orbits in the equatorial plane, co- and counter-rotating with the hole">photon orbits</dt><dd data-bh id="stat-photon">–</dd>
+          <dt data-bh title="Width of the shadow seen from far away along this inclination, in units of M (2√27 ≈ 10.39 M without spin). With spin it is flattened (width &lt; height) and shifted from the hole's centre.">shadow ⌀ (w × h)</dt><dd data-bh id="stat-shadow">–</dd>
+          <dt data-bh title="Shift of the shadow's centre along the spin's projected equator, in M">shadow shift</dt><dd data-bh id="stat-shadow-shift">–</dd>
+          <dt data-bh title="Angular diameter of the shadow as seen from the camera">apparent ⌀</dt><dd data-bh id="stat-shadow-angle">–</dd>
+          <dt data-bh title="Angular diameter if this hole were Sgr A* (4.26 × 10⁶ M☉ at 8.28 kpc). EHT 2022: 51.8 ± 2.3 µas (ring)">as Sgr A*</dt><dd data-bh id="stat-sgra">–</dd>
+          <dt data-bh title="Angular diameter if this hole were M87* (6.5 × 10⁹ M☉ at 16.8 Mpc). EHT 2019: 42 ± 3 µas (ring)">as M87*</dt><dd data-bh id="stat-m87">–</dd>
           <dt data-bh title="Full-resolution rays per pixel accumulated so far (anti-aliasing); refinement restarts whenever the view changes">samples / pixel</dt><dd data-bh id="stat-samples">–</dd>
           <dt data-gpu>gravity</dt><dd data-gpu id="stat-solver">–</dd>
           <dt data-few>last step</dt><dd data-few id="stat-dt">–</dd>
@@ -125,7 +137,29 @@
           <figcaption>Energy error |ΔE/E₀| (log scale)</figcaption>
           <div class="plot-area">
             <canvas id="energy-plot" aria-label="Energy error against time"></canvas>
-            <div id="plot-tooltip" class="tooltip" hidden></div>
+            <div class="tooltip" hidden></div>
+          </div>
+        </figure>
+        <figure class="plot" data-selfgrav data-gpu>
+          <figcaption title="Radii about the origin enclosing 10%, 50% and 90% of the gravitating mass">Lagrangian radii (log scale)</figcaption>
+          <div class="legend" id="lagrangian-legend"></div>
+          <div class="plot-area">
+            <canvas id="lagrangian-plot" aria-label="Lagrangian radii against time"></canvas>
+            <div class="tooltip" hidden></div>
+          </div>
+        </figure>
+        <figure class="plot" data-pair>
+          <figcaption id="pair-caption">Eccentricity e of the main pair</figcaption>
+          <div class="plot-area">
+            <canvas id="ecc-plot" class="short" aria-label="Eccentricity against time"></canvas>
+            <div class="tooltip" hidden></div>
+          </div>
+        </figure>
+        <figure class="plot" data-pair>
+          <figcaption>Semi-major axis a of the main pair</figcaption>
+          <div class="plot-area">
+            <canvas id="sma-plot" class="short" aria-label="Semi-major axis against time"></canvas>
+            <div class="tooltip" hidden></div>
           </div>
         </figure>
 
@@ -145,6 +179,13 @@
             <input id="dark" type="range" min="0" max="0.6" step="0.01" />
             <output id="dark-value"></output>
           </label>
+          <label class="row" title="Colour map for bodies, particles and trails (accretion disks keep their physical blackbody colours). Viridis stays readable with every common form of colour blindness.">
+            <span>colours</span>
+            <select id="palette">
+              <option value="orange-blue">orange–blue</option>
+              <option value="viridis">viridis (colour-blind safe)</option>
+            </select>
+          </label>
           <label class="row">
             <span>tone map</span>
             <select id="tonemap">
@@ -152,6 +193,19 @@
               <option value="aces">ACES</option>
               <option value="none">none (clip)</option>
             </select>
+          </label>
+          <label class="row" title="Auto lowers the resolution (and GPU steps per frame) when the frame rate drops, and raises it again when there is headroom">
+            <span>quality</span>
+            <select id="quality">
+              <option value="auto">auto</option>
+              <option value="high">high</option>
+              <option value="medium">medium</option>
+              <option value="low">low</option>
+            </select>
+          </label>
+          <label class="row check">
+            <input id="reduced-motion" type="checkbox" />
+            <span>reduced motion (no automatic camera rotation)</span>
           </label>
         </section>
 
@@ -161,12 +215,83 @@
           <dt>frame (cpu)</dt><dd id="perf-cpu">–</dd>
           <dt data-gpu-compute id="perf-sim-label">simulation (gpu)</dt><dd data-gpu-compute id="perf-sim">–</dd>
           <dt>render (gpu)</dt><dd id="perf-gpu">–</dd>
+          <dt>resolution</dt><dd id="perf-res">–</dd>
         </dl>
-        <div class="hint" data-sim>click a body to follow it · drag to orbit · right- or shift-drag to pan · scroll to zoom · space pause · R reset · C recenter</div>
+        <div class="hint" data-sim>click a body to follow it · drag to orbit · right- or shift-drag to pan · scroll to zoom · H for all shortcuts</div>
         <div class="hint" data-bh>drag up/down to change the inclination, sideways to turn the sky · scroll to move closer or further</div>
       </div>
     </aside>
 
+    <aside id="explain" aria-labelledby="explain-title" hidden>
+      <div class="title">
+        <span id="explain-title"></span>
+        <button id="close-explain" type="button" title="Close (E)" aria-label="Close">×</button>
+      </div>
+      <div id="explain-body"></div>
+    </aside>
+
+    <dialog id="gallery" aria-labelledby="gallery-title">
+      <div class="title">
+        <h2 id="gallery-title">Scenes</h2>
+        <button type="button" data-close title="Close (Esc)" aria-label="Close">×</button>
+      </div>
+      <div id="gallery-sections"></div>
+    </dialog>
+
+    <dialog id="help" aria-labelledby="help-title">
+      <div class="title">
+        <h2 id="help-title">Controls</h2>
+        <button type="button" data-close title="Close (Esc)" aria-label="Close">×</button>
+      </div>
+      <div class="help-columns">
+        <dl class="keys">
+          <dt><kbd>Space</kbd></dt><dd>pause / play</dd>
+          <dt><kbd>R</kbd></dt><dd>reset the run</dd>
+          <dt><kbd>C</kbd></dt><dd>recenter the camera</dd>
+          <dt><kbd>F</kbd></dt><dd>follow the next body</dd>
+          <dt><kbd>[</kbd> <kbd>]</kbd></dt><dd>slower / faster (speed or steps per frame)</dd>
+          <dt><kbd>1</kbd>–<kbd>5</kbd></dt><dd>integrator (few-body scenes)</dd>
+          <dt><kbd>G</kbd></dt><dd>scene gallery</dd>
+          <dt><kbd>E</kbd></dt><dd>explain this scene</dd>
+          <dt><kbd>P</kbd></dt><dd>hide / show the panel</dd>
+          <dt><kbd>S</kbd></dt><dd>save a PNG</dd>
+          <dt><kbd>V</kbd></dt><dd>record a video</dd>
+          <dt><kbd>H</kbd> <kbd>?</kbd></dt><dd>this help</dd>
+          <dt><kbd>Esc</kbd></dt><dd>close a dialog</dd>
+        </dl>
+        <dl class="keys">
+          <dt>drag</dt><dd>orbit the camera</dd>
+          <dt>right- / shift-drag</dt><dd>pan</dd>
+          <dt>scroll</dt><dd>zoom</dd>
+          <dt>click a body</dt><dd>follow it</dd>
+          <dt>one finger</dt><dd>orbit (tap a body to follow it)</dd>
+          <dt>two fingers</dt><dd>pinch to zoom, move to pan</dd>
+        </dl>
+      </div>
+    </dialog>
+
+    <dialog id="record" aria-labelledby="record-title">
+      <div class="title">
+        <h2 id="record-title">Record a video</h2>
+        <button type="button" data-close title="Close (Esc)" aria-label="Close">×</button>
+      </div>
+      <p class="note">Frames are rendered one at a time at a fixed time step, so the video plays smoothly even if the scene runs slowly here. WebM (VP9), at the current view size.</p>
+      <form id="record-form" method="dialog">
+        <label class="row"><span>length</span><select id="rec-seconds"><option>5</option><option selected>10</option><option>20</option><option>30</option><option>60</option></select><span class="unit">s</span></label>
+        <label class="row"><span>frame rate</span><select id="rec-fps"><option>24</option><option selected>30</option><option>60</option></select><span class="unit">fps</span></label>
+        <label class="row"><span>quality</span><select id="rec-bitrate"><option value="4">4 Mbit/s</option><option value="8" selected>8 Mbit/s</option><option value="16">16 Mbit/s</option><option value="32">32 Mbit/s</option></select></label>
+        <p id="rec-size" class="note"></p>
+        <div class="buttons">
+          <button id="rec-start" type="submit">Start recording</button>
+        </div>
+      </form>
+      <div id="rec-progress" hidden>
+        <progress id="rec-bar" max="1" value="0"></progress>
+        <div class="buttons"><span id="rec-status" role="status"></span><button id="rec-cancel" type="button">Cancel</button></div>
+      </div>
+    </dialog>
+
+    <div id="toast" role="status" hidden></div>
     <div id="message" role="status">Starting WebGPU…</div>
 
     <script type="module" src="/src/main.ts"></script>

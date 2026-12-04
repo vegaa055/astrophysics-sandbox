@@ -2,7 +2,7 @@
 //! is available, e.g. on CI runners.
 
 use sim_core::{DVec3, System, ic};
-use sim_gpu::{Energies, GpuNBody, NBodyParams, Solver};
+use sim_gpu::{Energies, GpuNBody, LAGRANGIAN_FRACTIONS, NBodyParams, Solver};
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -453,4 +453,23 @@ fn central_mass_keeps_circular_orbits_and_swallows_plungers() {
     );
     assert_eq!(state.vel[1][3], -2.0, "plunging particle not swallowed");
     assert_eq!(state.pos[1], [0.0; 4]);
+}
+
+/// The mass profile reduced on the GPU gives the Lagrangian radii of a
+/// Plummer sphere, r_f = a / √(f^(−2/3) − 1) (with f measured inside the
+/// sampler's truncation at 10 a, which holds 98.5% of the mass).
+#[test]
+fn lagrangian_radii_match_the_plummer_profile() {
+    let (device, queue) = gpu_or_skip!();
+    let p = ic::plummer_sphere(65_536, 5);
+    let mut nb = GpuNBody::new(&device, &p, None, NBodyParams::direct(1e-3, EPS as f32));
+    run(&mut nb, &device, &queue, 0);
+    let e = nb.baseline().unwrap();
+    let a = 3.0 * std::f64::consts::PI / 16.0;
+    let inside = 1000f64 / 101f64.powf(1.5);
+    for (f, r) in LAGRANGIAN_FRACTIONS.iter().zip(e.lagrangian) {
+        let want = a / ((f * inside).powf(-2.0 / 3.0) - 1.0).sqrt();
+        println!("{f}: r = {r:.4}, Plummer {want:.4}");
+        assert!((r / want - 1.0).abs() < 0.03, "r_{f} = {r}, want {want}");
+    }
 }

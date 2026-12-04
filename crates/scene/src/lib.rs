@@ -23,7 +23,7 @@ pub use gpu::{
     MAX_DIRECT_SOURCES, ParamSpec, SolverChoice,
 };
 pub use scenario::Scenario;
-pub use sim_gpu::Solver;
+pub use sim_gpu::{LAGRANGIAN_FRACTIONS, Solver};
 use trails::Trails;
 
 /// Seed used when a scenario does not give one.
@@ -484,6 +484,26 @@ impl Scene {
     }
 
     /// The watched triple's elements, for presets that declare one.
+    /// Osculating semi-major axis and eccentricity of the scene's main
+    /// pair: the pair whose precession is measured, the inner binary of a
+    /// watched triple, or the only two bodies. None for other scenes, once
+    /// the pair has merged, or while it is unbound.
+    pub fn pair_elements(&self) -> Option<(f64, f64)> {
+        let f = self.few_body()?;
+        let sys = &f.sim.system;
+        let (i, j) = match (f.sim.apsides(), f.preset.watch) {
+            (Some(t), _) => t.pair,
+            (None, Some((pair, _))) => pair,
+            (None, None) if sys.len() == 2 => (0, 1),
+            _ => return None,
+        };
+        if !f.sim.merges().is_empty() || i.max(j) >= sys.len() {
+            return None;
+        }
+        let el = Elements::of_pair(&sys.particles, i, j, sys.g);
+        el.is_bound().then_some((el.a, el.e))
+    }
+
     pub fn watch(&self) -> Option<Watch> {
         let f = self.few_body()?;
         let (pair, k) = f.preset.watch?;

@@ -191,6 +191,7 @@ pub struct BlackHole {
     ms_per_mray: Option<f64>,
     /// Rays traced in the frame before, whose time the renderer reports.
     last_rays: u64,
+    max_samples: u32,
     backdrop: Option<Backdrop>,
     /// What the attached image source was made for: the tracer's buffer
     /// generation and the inclination (the backdrop's rotation).
@@ -251,6 +252,7 @@ impl BlackHole {
             camera_from_values: true,
             ms_per_mray: None,
             last_rays: 0,
+            max_samples: 64,
             backdrop: preset.backdrop.map(|(id, count)| Backdrop {
                 run: GpuRun::new(
                     crate::gpu::find(id).expect("backdrop preset exists"),
@@ -323,6 +325,14 @@ impl BlackHole {
     pub fn disk_outer(&self) -> Option<f64> {
         let r = self.get("disk_outer");
         (r > self.kerr().isco()).then_some(r)
+    }
+
+    /// Full-resolution samples per pixel to stop at (at least 1).
+    pub fn set_max_samples(&mut self, n: u32) {
+        self.max_samples = n.max(1);
+        if let Some(t) = &mut self.tracer {
+            t.max_samples = self.max_samples;
+        }
     }
 
     /// Full-resolution samples per pixel so far, and the target.
@@ -422,9 +432,12 @@ impl BlackHole {
         let distance = self.try_get("backdrop_distance").unwrap_or(60.0) as f32;
         let gain = self.try_get("backdrop_gain").unwrap_or(1.0) as f32;
         let (w, h) = (gpu.config.width, gpu.config.height);
-        let tracer = self
-            .tracer
-            .get_or_insert_with(|| KerrTracer::new(&gpu.device, w, h));
+        let max_samples = self.max_samples;
+        let tracer = self.tracer.get_or_insert_with(|| {
+            let mut t = KerrTracer::new(&gpu.device, w, h);
+            t.max_samples = max_samples;
+            t
+        });
         tracer.resize(&gpu.device, w, h);
 
         let mut rebound = false;
@@ -444,6 +457,7 @@ impl BlackHole {
             env.brightness = 0.3 * render::auto_brightness(b.run.count());
             env.dark_brightness = renderer.dark_brightness;
             env.color_mode = b.run.preset.color_mode;
+            env.palette = renderer.palette;
             env.speed_scale = b.run.preset.speed_scale;
             env.update(
                 &gpu.queue,

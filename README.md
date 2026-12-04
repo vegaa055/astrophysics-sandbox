@@ -3,9 +3,12 @@
 A browser physics sandbox for gravitational N-body dynamics and relativistic
 light bending around a Kerr black hole. Physics in Rust (compiled to
 WebAssembly), GPU work in WebGPU through `wgpu`. See [ROADMAP.md](ROADMAP.md)
-for the phase plan.
+for the phase plan, [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for how it
+fits together and [docs/PHYSICS.md](docs/PHYSICS.md) for the physics and
+references.
 
-**Status:** Phase 6 (bridging dynamics and relativity). Few-body systems
+**Status:** all seven phases done; Phase 7 added the gallery, explanations,
+live plots, capture, quality scaling, accessibility and deployment. Few-body systems
 integrate in f64 on the CPU with orbit trails and a choice of five
 integrators, including Kozai–Lidov and circumbinary-planet demos. Star
 clusters, disk galaxies with live dark halos, restricted (Toomre & Toomre)
@@ -21,7 +24,13 @@ The two halves meet in Phase 6: post-Newtonian gravity (1PN precession,
 inspiralling black hole binary; black holes in GPU galaxy mergers and a
 pseudo-Newtonian hole that tidally disrupts a star; and a live galaxy
 merger seen through a Kerr black hole. Every run is described by a scenario (scene, seed and changed settings)
-that can be saved as JSON or shared as a link.
+that can be saved as JSON or shared as a link. A gallery shows every scene
+with a thumbnail, and an "explain" panel says what each one shows, what to
+try and where to read more. Live plots show the energy error, Lagrangian
+radii and the main pair's orbital elements, and the panel reads out the
+black hole shadow's size (also as it would appear for Sgr A* and M87*).
+The view can be saved as a PNG or recorded as a WebM video, rendered
+offline at a fixed time step.
 
 ## Layout
 
@@ -43,7 +52,9 @@ crates/
               each frame, scenarios (JSON / URL), picking and camera follow
   web/        wasm-bindgen glue exposing an `App` class to TypeScript (wasm32 only)
   native/     desktop window (winit) using the same renderer; tree and ray tracer benchmarks
-web/          Vite + TypeScript shell: WebGPU detection, HUD, input
+web/          Vite + TypeScript shell: WebGPU detection, panel, input (mouse, touch, keys),
+              live plots, gallery and explanations, PNG and WebM capture, quality scaling
+docs/         ARCHITECTURE.md (how it fits together), PHYSICS.md (physics notes, references)
 ```
 
 ## Prerequisites
@@ -64,6 +75,16 @@ npm run dev
 Open <http://localhost:5173>. Drag to orbit, right- or shift-drag to pan,
 scroll to zoom, Space to pause, R to reset. Click a star (few-body) or a
 galaxy center (GPU encounters) to follow it with the camera; C recenters.
+On a touch screen, one finger orbits (a tap follows a body) and two pinch
+to zoom and pan; on narrow screens the panel becomes a bottom sheet.
+
+Keys: G opens the scene gallery, E the explanation of the current scene,
+H or ? the list of controls. F follows the next body, [ and ] halve or
+double the speed (GPU scenes: one step per frame fewer or more), 1–5 pick
+the integrator, P hides the panel, S saves a PNG and V records a video
+(length, frame rate and bit rate; each frame advances the scene by exactly
+1/fps, so the video is smooth even when the scene runs slowly live). Esc
+closes a dialog.
 For few-body scenes the panel picks the integrator, step size (or η for the
 adaptive Hermite) and playback speed; for GPU scenes, the particle count
 (4k to 1M), seed, steps per frame, dt and softening, the gravity solver and
@@ -80,7 +101,18 @@ few-body scenes add the gravity (Newtonian, 1PN, 1PN + 2.5PN) and a "speed
 of light ×" slider, and show the measured pericenter shift per orbit next to
 the GR prediction, the pair's a and e, and mergers. Exposure, bloom,
 dark-matter brightness and tone mapping (AgX, ACES, none) apply to every
-scene.
+scene, as do three display settings that are remembered between visits:
+
+- **colours:** the default orange–blue map or viridis, which stays
+  readable with every common form of colour blindness;
+- **quality:** high, medium or low (render scale 1, 0.75 or 0.5 times the
+  device pixel ratio, capped at 2; black holes refine to 64, 32 or 16
+  samples per pixel), or auto (the default), which lowers the resolution
+  when the frame rate drops below 45 fps (or first halves the GPU steps per
+  frame if the simulation is the bottleneck) and raises it again when
+  there is headroom;
+- **reduced motion:** no automatic camera rotation; on by default when the
+  system asks for reduced motion.
 
 The URL always holds the current scenario, e.g.
 `?scene=merger&seed=42&n=1048576&p.pericenter=2`,
@@ -94,12 +126,29 @@ initial conditions on every machine.
 
 After changing Rust code, run `npm run wasm` in `web/`; Vite reloads the page.
 
+The gallery's thumbnails (`web/public/thumbs/`) are rendered by the page
+itself: with the dev server running, open
+<http://localhost:5173/?thumbnails> (or `?thumbnails=kerr,merger` for a
+few) and keep it visible until it reports that the files are saved.
+
 Production build (release wasm, type-check, bundle into `web/dist/`):
 
 ```powershell
 cd web
 npm run build
 ```
+
+## Deploy
+
+`web/dist` is a static site: the wasm build is single-threaded, so it needs
+no cross-origin isolation (COOP/COEP) headers and any static host works.
+`BASE_PATH` sets the URL prefix it is served under (default `/`).
+
+For GitHub Pages: in the repository's Settings → Pages, set the source to
+"GitHub Actions", then run the **Pages** workflow
+(`.github/workflows/pages.yml`) from the Actions tab. It builds with the
+repository's base path and publishes the site. It runs only when started by
+hand; the file says how to publish on every push instead.
 
 ## Run natively
 
@@ -382,7 +431,14 @@ cargo test --workspace
 ```
 
 `web/`: `npm run check` type-checks the TypeScript. CI runs all of the above
-plus the production web build (`.github/workflows/ci.yml`).
+plus the production web build (`.github/workflows/ci.yml`). The browser UI
+is checked by hand; headless browser smoke tests are not set up yet.
+
+The Lagrangian radii come from a GPU histogram of mass in log r; a GPU test
+checks them against the analytic Plummer profile (within 1% for 65,536
+particles). `sim_core::kerr::shadow_size` is checked against 2√27 M without
+spin, and the a = 0.998 edge-on shadow comes out narrower than it is tall
+and shifted.
 
 ## Notes
 

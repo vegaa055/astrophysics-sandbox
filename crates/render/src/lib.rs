@@ -12,7 +12,7 @@ pub use env::EnvironmentMap;
 pub use gpu::Gpu;
 pub use post::{PostSettings, ToneMap};
 pub use renderer::{
-    ColorMode, EnvironmentSource, ImageSource, ParticleSource, PointVertex, Renderer,
+    ColorMode, EnvironmentSource, ImageSource, Palette, ParticleSource, PointVertex, Renderer,
     auto_brightness,
 };
 pub use wgpu;

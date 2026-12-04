@@ -10,7 +10,7 @@ use glam::{Mat4, Vec3, Vec4};
 
 use crate::post::HDR_FORMAT;
 use crate::renderer::{CameraUniform, scene_module};
-use crate::{ColorMode, ParticleSource};
+use crate::{ColorMode, Palette, ParticleSource};
 
 /// Faces in the order of cube map layers: +X, −X, +Y, −Y, +Z, −Z, each as
 /// (right, up, forward) so that texture u runs along `right` and v against
@@ -67,6 +67,7 @@ pub struct EnvironmentMap {
     pub brightness: f32,
     pub dark_brightness: f32,
     pub color_mode: ColorMode,
+    pub palette: Palette,
     pub speed_scale: f32,
 }
 
@@ -269,6 +270,7 @@ impl EnvironmentMap {
             point_size_px: 2.0,
             brightness: 1.0,
             dark_brightness: 0.15,
+            palette: Palette::default(),
             color_mode: ColorMode::Tag,
             speed_scale: 1.0,
         }
@@ -339,7 +341,8 @@ impl EnvironmentMap {
                 speed_scale: self.speed_scale.max(1e-6),
                 color_mode: self.color_mode as u32,
                 dark_brightness: self.dark_brightness,
-                _pad: [0.0; 3],
+                palette: self.palette as u32,
+                _pad: [0.0; 2],
             };
             queue.write_buffer(camera, 0, bytemuck::bytes_of(&u));
         }

@@ -4,8 +4,27 @@
     {
       "name": "web",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["web/node_modules/vite/bin/vite.js", "web"],
+      "runtimeArgs": [
+        "web/node_modules/vite/bin/vite.js",
+        "web"
+      ],
       "port": 5173
+    },
+    {
+      "name": "web-dist",
+      "runtimeExecutable": "node",
+      "runtimeArgs": [
+        "web/node_modules/vite/bin/vite.js",
+        "preview",
+        "web",
+        "--port",
+        "4173",
+        "--strictPort",
+        "--base",
+        "/astrophysics-sandbox/"
+      ],
+      "port": 4173,
+      "url": "http://localhost:4173"
     }
   ]
 }

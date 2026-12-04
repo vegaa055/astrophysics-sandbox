@@ -89,7 +89,7 @@ struct ParamsUniform {
     n_src: u32,
     ext_mass: f32,
     ext_rs: f32,
-    _pad: u32,
+    profile_scale: f32,
 }
 
 /// Global quantities reduced on the GPU (summed in f32).
@@ -102,6 +102,47 @@ pub struct Energies {
     pub potential: f64,
     pub momentum: [f64; 3],
     pub mass: f64,
+    /// Lagrangian radii: radii about the origin that enclose the fractions
+    /// [`LAGRANGIAN_FRACTIONS`] of the mass, from a histogram with eight
+    /// logarithmic bins per factor of two (interpolated within a bin).
+    pub lagrangian: [f64; LAGRANGIAN_FRACTIONS.len()],
+}
+
+/// Mass fractions of [`Energies::lagrangian`].
+pub const LAGRANGIAN_FRACTIONS: [f64; 5] = [0.1, 0.25, 0.5, 0.75, 0.9];
+
+/// Mass profile histogram (must match nbody.wgsl).
+const PROFILE_BINS: usize = 128;
+const PROFILE_PER_OCTAVE: f64 = 8.0;
+const PROFILE_MIN_LOG2: f64 = -8.0;
+/// Fixed-point units for the whole mass: 2³⁰, so sums fit in a u32.
+const PROFILE_TOTAL: f64 = (1u64 << 30) as f64;
+
+/// Radii enclosing `fractions` of the mass, from a histogram of mass in
+/// logarithmic shells (bin k spans 2^(MIN + k/PER) to 2^(MIN + (k+1)/PER)),
+/// interpolating linearly in log r within the bin where the cumulative mass
+/// crosses each fraction.
+fn lagrangian_radii(bins: &[u32], fractions: &[f64]) -> Vec<f64> {
+    let total: f64 = bins.iter().map(|&b| b as f64).sum();
+    let edge = |k: f64| (PROFILE_MIN_LOG2 + k / PROFILE_PER_OCTAVE).exp2();
+    fractions
+        .iter()
+        .map(|&f| {
+            if total <= 0.0 {
+                return 0.0;
+            }
+            let target = f * total;
+            let mut below = 0.0;
+            for (k, &b) in bins.iter().enumerate() {
+                let m = b as f64;
+                if below + m >= target && m > 0.0 {
+                    return edge(k as f64 + (target - below) / m);
+                }
+                below += m;
+            }
+            edge(bins.len() as f64)
+        })
+        .collect()
 }
 
 impl Energies {
@@ -119,15 +160,17 @@ impl Energies {
         ((self.total() - base.total()) / base.total()).abs()
     }
 
-    fn from_sums(time: f64, sums: &[[f32; 4]]) -> Self {
+    fn from_sums(time: f64, sums: &[[f32; 4]], profile: &[u32]) -> Self {
         let [k, w, m, _] = sums[0].map(f64::from);
         let [px, py, pz, _] = sums[1].map(f64::from);
+        let radii = lagrangian_radii(profile, &LAGRANGIAN_FRACTIONS);
         Self {
             time,
             kinetic: k,
             potential: w,
             momentum: [px, py, pz],
             mass: m,
+            lagrangian: std::array::from_fn(|i| radii[i]),
         }
     }
 }
@@ -142,6 +185,7 @@ struct Pipelines {
     kick: wgpu::ComputePipeline,
     reduce_partial: wgpu::ComputePipeline,
     reduce_final: wgpu::ComputePipeline,
+    mass_profile: wgpu::ComputePipeline,
 }
 
 /// A gravitating system living in GPU memory.
@@ -155,7 +199,11 @@ pub struct GpuNBody {
     #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     acc: wgpu::Buffer,
     sums: wgpu::Buffer,
+    profile: wgpu::Buffer,
+    /// Sums (32 bytes) then the mass profile.
     staging: wgpu::Buffer,
+    /// Fixed-point units per unit mass in the profile.
+    profile_scale: f32,
     bind_group: wgpu::BindGroup,
     pipelines: Pipelines,
     /// Present when the solver is a tree.
@@ -235,15 +283,26 @@ impl GpuNBody {
             wgpu::BufferUsages::empty(),
         );
         let sums = storage("nbody sums", &[0u8; 32], wgpu::BufferUsages::empty());
+        let profile = storage(
+            "nbody mass profile",
+            &[0u8; PROFILE_BINS * 4],
+            wgpu::BufferUsages::COPY_DST,
+        );
+        let total_mass: f64 = particles.mass.iter().filter(|&&m| m > 0.0).sum();
+        let profile_scale = if total_mass > 0.0 {
+            (PROFILE_TOTAL / total_mass) as f32
+        } else {
+            0.0
+        };
         let staging = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("nbody sums readback"),
-            size: 32,
+            size: 32 + PROFILE_BINS as u64 * 4,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("nbody params"),
-            contents: bytemuck::bytes_of(&Self::uniform(n as u32, n_src, params)),
+            contents: bytemuck::bytes_of(&Self::uniform(n as u32, n_src, params, profile_scale)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -275,6 +334,7 @@ impl GpuNBody {
                 storage_entry(3),
                 storage_entry(4),
                 storage_entry(5),
+                storage_entry(6),
             ],
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -305,6 +365,10 @@ impl GpuNBody {
                     binding: 5,
                     resource: sums.as_entire_binding(),
                 },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: profile.as_entire_binding(),
+                },
             ],
         });
 
@@ -330,6 +394,7 @@ impl GpuNBody {
             kick: pipeline("kick"),
             reduce_partial: pipeline("reduce_partial"),
             reduce_final: pipeline("reduce_final"),
+            mass_profile: pipeline("mass_profile"),
         };
 
         let tree = Self::make_tree(device, n as u32, &pos_buf, &acc_buf, params);
@@ -341,7 +406,9 @@ impl GpuNBody {
             vel: vel_buf,
             acc: acc_buf,
             sums,
+            profile,
             staging,
+            profile_scale,
             bind_group,
             pipelines,
             tree,
@@ -389,7 +456,7 @@ impl GpuNBody {
         }
     }
 
-    fn uniform(n: u32, n_src: u32, p: NBodyParams) -> ParamsUniform {
+    fn uniform(n: u32, n_src: u32, p: NBodyParams, profile_scale: f32) -> ParamsUniform {
         ParamsUniform {
             n,
             dt: p.dt,
@@ -398,7 +465,7 @@ impl GpuNBody {
             n_src,
             ext_mass: p.central.mass,
             ext_rs: p.central.r_s,
-            _pad: 0,
+            profile_scale,
         }
     }
 
@@ -443,7 +510,12 @@ impl GpuNBody {
         queue.write_buffer(
             &self.params_buf,
             0,
-            bytemuck::bytes_of(&Self::uniform(self.n, self.n_src, params)),
+            bytemuck::bytes_of(&Self::uniform(
+                self.n,
+                self.n_src,
+                params,
+                self.profile_scale,
+            )),
         );
         match (params.solver, &self.tree) {
             (Solver::Tree { theta }, Some(tree)) => tree.set_params(
@@ -519,6 +591,9 @@ impl GpuNBody {
         };
         let measure = self.readback.load(Ordering::Acquire) == IDLE;
         let groups = self.n.div_ceil(WORKGROUP);
+        if measure {
+            encoder.clear_buffer(&self.profile, 0, None);
+        }
         {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("nbody"),
@@ -552,13 +627,16 @@ impl GpuNBody {
                 pass.dispatch_workgroups(groups, 1, 1);
                 pass.set_pipeline(&p.reduce_final);
                 pass.dispatch_workgroups(1, 1, 1);
+                pass.set_pipeline(&p.mass_profile);
+                pass.dispatch_workgroups(groups, 1, 1);
             }
         }
         self.forces_ready = true;
         self.time += steps as f64 * self.params.dt as f64;
         self.steps += steps as u64;
         if measure {
-            encoder.copy_buffer_to_buffer(&self.sums, 0, &self.staging, 0, None);
+            encoder.copy_buffer_to_buffer(&self.sums, 0, &self.staging, 0, Some(32));
+            encoder.copy_buffer_to_buffer(&self.profile, 0, &self.staging, 32, None);
             self.copy_encoded = true;
             self.pending_time = self.time;
         }
@@ -590,8 +668,9 @@ impl GpuNBody {
         }
         let e = {
             let view = self.staging.get_mapped_range(..).ok()?;
-            let sums: &[[f32; 4]] = bytemuck::cast_slice(&view);
-            Energies::from_sums(self.pending_time, sums)
+            let sums: &[[f32; 4]] = bytemuck::cast_slice(&view[..32]);
+            let profile: &[u32] = bytemuck::cast_slice(&view[32..]);
+            Energies::from_sums(self.pending_time, sums, profile)
         };
         self.staging.unmap();
         self.readback.store(IDLE, Ordering::Release);

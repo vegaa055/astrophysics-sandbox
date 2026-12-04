@@ -534,6 +534,42 @@ pub fn captured(a: f64, xi: f64, eta: f64, r_obs: f64, margin: f64) -> Option<bo
     }
 }
 
+/// Size of the shadow seen by a distant observer at inclination `theta_o`,
+/// from Bardeen's critical curve, in units of M on the observer's sky
+/// (impact parameters).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowSize {
+    /// Horizontal extent (perpendicular to the projected spin axis).
+    pub width: f64,
+    /// Vertical extent (along the projected spin axis).
+    pub height: f64,
+    /// Offset of the horizontal center from the hole's position: the
+    /// shadow shifts towards the side where photons orbit against the spin.
+    pub shift: f64,
+}
+
+impl ShadowSize {
+    /// Mean diameter (2√27 ≈ 10.39 for Schwarzschild).
+    pub fn diameter(&self) -> f64 {
+        0.5 * (self.width + self.height)
+    }
+}
+
+pub fn shadow_size(a: f64, theta_o: f64) -> ShadowSize {
+    let curve = critical_curve(a, theta_o, 400);
+    let (lo, hi) = curve
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(lo, hi), &(x, _)| {
+            (lo.min(x), hi.max(x))
+        });
+    let top = curve.iter().fold(0.0f64, |m, &(_, y)| m.max(y.abs()));
+    ShadowSize {
+        width: hi - lo,
+        height: 2.0 * top,
+        shift: 0.5 * (hi + lo),
+    }
+}
+
 /// Angular radius of the Schwarzschild shadow seen by a static observer at
 /// radius `r`: sin ψ = √27 √(1 − 2/r) / r (Synge 1966).
 pub fn schwarzschild_shadow_angle(r: f64) -> f64 {
@@ -953,5 +989,22 @@ mod tests {
             let y = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
             assert!((y - 1.0).abs() < 0.1, "{c:?}");
         }
+    }
+
+    #[test]
+    fn shadow_size_is_round_for_schwarzschild_and_flattened_for_kerr() {
+        let s = shadow_size(0.0, 1.2);
+        let d = 2.0 * 27f64.sqrt();
+        assert!(
+            (s.width - d).abs() < 1e-3 && (s.height - d).abs() < 1e-3,
+            "{s:?}"
+        );
+        assert!(s.shift.abs() < 1e-9);
+        // Near-extremal, edge-on: the prograde edge at α = −2.11 (see the
+        // critical curve test), the retrograde one near 7.0, so the shadow
+        // is narrower than it is tall and shifted towards +α.
+        let k = shadow_size(0.998, std::f64::consts::FRAC_PI_2);
+        assert!(k.width < k.height && k.shift > 2.0, "{k:?}");
+        assert!((k.height - d).abs() < 0.3, "{k:?}");
     }
 }
