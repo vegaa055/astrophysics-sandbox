@@ -39,6 +39,10 @@ const ui = {
   stepsValue: $<HTMLOutputElement>("steps-value"),
   gpuDt: $<HTMLInputElement>("gpu-dt"),
   softening: $<HTMLInputElement>("softening"),
+  solver: $<HTMLSelectElement>("solver"),
+  thetaRow: $("theta-row"),
+  theta: $<HTMLInputElement>("theta"),
+  thetaValue: $<HTMLOutputElement>("theta-value"),
   pause: $<HTMLButtonElement>("pause"),
   reset: $<HTMLButtonElement>("reset"),
   exposure: $<HTMLInputElement>("exposure"),
@@ -49,6 +53,7 @@ const ui = {
   stat: {
     time: $("stat-time"),
     steps: $("stat-steps"),
+    solver: $("stat-solver"),
     dt: $("stat-dt"),
     energy: $("stat-energy"),
     angmom: $("stat-angmom"),
@@ -100,7 +105,8 @@ function fitCanvas(maxDim: number): [number, number] {
 
 const fmtExp = (x: number | undefined) => (x === undefined ? "…" : x === 0 ? "0" : x.toExponential(2));
 const fmtMs = (x: number | undefined) => (x === undefined ? "n/a" : `${x.toFixed(2)} ms`);
-const fmtCount = (n: number) => (n % 1024 === 0 ? `${n / 1024}k` : n.toLocaleString());
+const fmtCount = (n: number) =>
+  n % 1048576 === 0 ? `${n / 1048576}M` : n % 1024 === 0 ? `${n / 1024}k` : n.toLocaleString();
 
 const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -244,6 +250,15 @@ async function main() {
     }
     ui.follow.value = app.follow === undefined ? "" : String(app.follow);
   };
+  // The solver menu, θ (only while the tree is in use) and the stat line.
+  const syncSolver = () => {
+    ui.solver.value = app.solver ?? "auto";
+    const tree = app.solver_in_use === "tree";
+    ui.thetaRow.hidden = !tree;
+    ui.theta.value = String(app.theta);
+    ui.thetaValue.textContent = app.theta.toFixed(2);
+    ui.stat.solver.textContent = tree ? `tree, θ ${app.theta.toFixed(2)}` : "direct";
+  };
   const refreshPanel = () => {
     ui.scene.value = app.scene_id;
     ui.description.textContent = app.description;
@@ -263,6 +278,7 @@ async function main() {
       ui.stepsValue.textContent = String(app.steps_per_frame);
       ui.gpuDt.value = String(Number(app.gpu_dt.toPrecision(4)));
       ui.softening.value = String(Number(app.softening.toPrecision(4)));
+      syncSolver();
     }
     syncParams();
     syncFollow();
@@ -378,6 +394,14 @@ async function main() {
   };
   ui.gpuDt.addEventListener("change", applyGpuParams);
   ui.softening.addEventListener("change", applyGpuParams);
+  // A different solver (or θ) changes the forces and the potential: the
+  // energy baseline restarts, as for softening.
+  const applySolver = () => {
+    attempt(() => app.set_solver(ui.solver.value, Number(ui.theta.value)));
+  };
+  ui.solver.addEventListener("change", applySolver);
+  ui.theta.addEventListener("input", () => (ui.thetaValue.textContent = Number(ui.theta.value).toFixed(2)));
+  ui.theta.addEventListener("change", applySolver);
 
   ui.exposure.addEventListener("input", () => {
     app.exposure = 2 ** Number(ui.exposure.value);

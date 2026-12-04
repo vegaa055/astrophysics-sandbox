@@ -958,6 +958,7 @@ dependencies = [
  "render",
  "scene",
  "sim-core",
+ "sim-gpu",
  "winit",
 ]
 

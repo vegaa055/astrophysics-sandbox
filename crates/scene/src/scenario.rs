@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 use sim_core::integrators::IntegratorKind;
 
+use crate::gpu::{DEFAULT_THETA, SolverChoice};
 use crate::{Content, DEFAULT_SEED, Scene};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -43,6 +44,12 @@ pub struct Scenario {
     /// GPU scenes: integration steps per displayed frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub steps_per_frame: Option<u32>,
+    /// GPU scenes: force solver, `direct` or `tree` (absent: automatic).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solver: Option<String>,
+    /// GPU scenes: Barnes–Hut opening angle.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theta: Option<f64>,
     /// GPU scenes: initial-condition parameters by key.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, f64>,
@@ -74,6 +81,8 @@ impl Scenario {
         put("dt", self.dt.map(|v| v.to_string()));
         put("softening", self.softening.map(|v| v.to_string()));
         put("steps", self.steps_per_frame.map(|v| v.to_string()));
+        put("solver", self.solver.clone());
+        put("theta", self.theta.map(|v| v.to_string()));
         for (k, v) in &self.params {
             out.push(format!("p.{k}={v}"));
         }
@@ -109,6 +118,8 @@ impl Scenario {
                 "dt" => s.dt = Some(num()?),
                 "softening" => s.softening = Some(num()?),
                 "steps" => s.steps_per_frame = Some(int()? as u32),
+                "solver" => s.solver = Some(v.to_string()),
+                "theta" => s.theta = Some(num()?),
                 _ => {
                     if let Some(key) = k.strip_prefix("p.") {
                         s.params.insert(key.to_string(), num()?);
@@ -167,8 +178,14 @@ impl Scene {
                 if params.softening != p.softening as f32 {
                     s.softening = Some(from_f32(params.softening));
                 }
-                if g.steps_per_frame != p.steps_per_frame {
+                if g.steps_per_frame != p.default_steps(g.requested_count()) {
                     s.steps_per_frame = Some(g.steps_per_frame);
+                }
+                if g.solver_choice() != SolverChoice::Auto {
+                    s.solver = Some(g.solver_choice().id().to_string());
+                }
+                if g.theta() != DEFAULT_THETA {
+                    s.theta = Some(g.theta());
                 }
                 for (spec, &v) in p.params.iter().zip(g.values()) {
                     if v != spec.default {
@@ -214,6 +231,17 @@ impl Scene {
             if let Some(steps) = s.steps_per_frame {
                 run.steps_per_frame = steps.clamp(1, 64);
             }
+            let choice = match &s.solver {
+                Some(id) => SolverChoice::from_id(id)
+                    .ok_or_else(|| format!("unknown solver {id:?} (auto, direct or tree)"))?,
+                None => SolverChoice::Auto,
+            };
+            let theta = s
+                .theta
+                .map(|v| finite("theta", v))
+                .transpose()?
+                .unwrap_or(DEFAULT_THETA);
+            run.set_solver(choice, theta);
             return Ok(Self::with_content(Content::Gpu(Box::new(run)), 0.0));
         }
 
@@ -261,12 +289,15 @@ mod tests {
         let g = scene.gpu_run_mut().unwrap();
         g.set_params(0.01, 0.08);
         g.steps_per_frame = 4;
+        g.set_solver(SolverChoice::Tree, 0.7);
         let s = scene.scenario();
         assert_eq!(s.seed, Some(9));
         assert_eq!(s.n, Some(4096));
         assert_eq!(s.dt, Some(0.01));
         assert_eq!(s.softening, Some(0.08));
         assert_eq!(s.params.get("pericenter"), Some(&2.5));
+        assert_eq!(s.solver.as_deref(), Some("tree"));
+        assert_eq!(s.theta, Some(0.7));
 
         let json = s.to_json();
         assert_eq!(Scenario::from_json(&json).unwrap(), s);
@@ -301,6 +332,7 @@ mod tests {
         assert!(bad(r#"{"scene": "binary", "integrator": "euler"}"#).is_err());
         assert!(bad(r#"{"scene": "toomre", "dt": -1}"#).is_err());
         assert!(bad(r#"{"scene": "toomre", "typo": 1}"#).is_err());
+        assert!(bad(r#"{"scene": "toomre", "solver": "fmm"}"#).is_err());
         assert!(Scenario::from_query("x=1").unwrap().is_none());
         assert!(Scenario::from_query("scene=toomre&seed=x").is_err());
     }

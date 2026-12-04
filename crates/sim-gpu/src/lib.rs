@@ -1,8 +1,10 @@
 //! Large-N gravity on the GPU.
 //!
 //! [`GpuNBody`] keeps particles in storage buffers and advances them with a
-//! leapfrog (kick–drift–kick) integrator whose forces come from a tiled
-//! all-pairs WGSL kernel, O(N²) per step. Nothing is read back per frame:
+//! leapfrog (kick–drift–kick) integrator. Forces come from either a tiled
+//! all-pairs kernel, O(N²) per step ([`Solver::Direct`]), or a Barnes–Hut
+//! tree built on the GPU every step, O(N log N) ([`Solver::Tree`]).
+//! Nothing is read back per frame:
 //! the renderer draws straight from [`GpuNBody::pos_buffer`] and
 //! [`GpuNBody::vel_buffer`]. Energy and momentum are reduced on the GPU and
 //! read back asynchronously whenever the previous readback has finished.
@@ -16,8 +18,23 @@ use bytemuck::{Pod, Zeroable};
 use sim_core::Particles;
 use wgpu::util::DeviceExt;
 
+mod tree;
+pub use tree::{MAX_TREE_PARTICLES, TreeStats};
+use tree::{Tree, TreeUniform};
+
 /// Threads per workgroup in every kernel (must match `WG` in nbody.wgsl).
 pub const WORKGROUP: u32 = 256;
+
+/// How forces are computed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Solver {
+    /// Every source on every particle, O(N · sources): exact up to f32
+    /// round-off. Best for small N and for restricted runs.
+    Direct,
+    /// Barnes–Hut on a tree rebuilt each step, O(N log N). Nodes seen
+    /// under an angle below `theta` (0.05–1) act as point masses.
+    Tree { theta: f32 },
+}
 
 /// Integration parameters, in the simulation's units.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -26,6 +43,19 @@ pub struct NBodyParams {
     /// Plummer softening ε (> 0).
     pub softening: f32,
     pub g: f32,
+    pub solver: Solver,
+}
+
+impl NBodyParams {
+    /// Direct summation with G = 1.
+    pub fn direct(dt: f32, softening: f32) -> Self {
+        Self {
+            dt,
+            softening,
+            g: 1.0,
+            solver: Solver::Direct,
+        }
+    }
 }
 
 #[repr(C)]
@@ -105,6 +135,8 @@ pub struct GpuNBody {
     staging: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     pipelines: Pipelines,
+    /// Present when the solver is a tree.
+    tree: Option<Tree>,
     /// Accelerations in `acc` match the current positions.
     forces_ready: bool,
     time: f64,
@@ -141,6 +173,7 @@ impl GpuNBody {
             .rposition(|&m| m != 0.0)
             .map_or(0, |i| i + 1) as u32;
         assert!(params.softening > 0.0, "GPU gravity needs softening > 0");
+        let params = Self::usable(params, n as u32);
         let pos: Vec<[f32; 4]> = (0..n)
             .map(|i| {
                 let x = particles.pos[i].as_vec3();
@@ -276,6 +309,7 @@ impl GpuNBody {
             reduce_final: pipeline("reduce_final"),
         };
 
+        let tree = Self::make_tree(device, n as u32, &pos_buf, &acc_buf, params);
         Self {
             n: n as u32,
             params,
@@ -287,6 +321,7 @@ impl GpuNBody {
             staging,
             bind_group,
             pipelines,
+            tree,
             forces_ready: false,
             time: 0.0,
             steps: 0,
@@ -297,6 +332,37 @@ impl GpuNBody {
             pending_time: 0.0,
             baseline: None,
             latest: None,
+        }
+    }
+
+    /// `params` with θ clamped, and the direct solver where a tree can't
+    /// be built (fewer than two or more than 2²² particles).
+    fn usable(mut params: NBodyParams, n: u32) -> NBodyParams {
+        if let Solver::Tree { theta } = &mut params.solver {
+            *theta = theta.clamp(0.05, 1.0);
+            if !(2..=MAX_TREE_PARTICLES).contains(&n) {
+                params.solver = Solver::Direct;
+            }
+        }
+        params
+    }
+
+    fn make_tree(
+        device: &wgpu::Device,
+        n: u32,
+        pos: &wgpu::Buffer,
+        acc: &wgpu::Buffer,
+        p: NBodyParams,
+    ) -> Option<Tree> {
+        match p.solver {
+            Solver::Tree { theta } => Some(Tree::new(
+                device,
+                n,
+                pos,
+                acc,
+                TreeUniform::new(n, theta, p.softening, p.g),
+            )),
+            Solver::Direct => None,
         }
     }
 
@@ -333,11 +399,14 @@ impl GpuNBody {
         &self.tracked.positions
     }
 
-    /// Change dt, softening or G without restarting. A softening change
-    /// alters the potential, so the energy baseline is re-measured.
-    pub fn set_params(&mut self, queue: &wgpu::Queue, params: NBodyParams) {
+    /// Change dt, softening, G or the solver without restarting. Anything
+    /// but dt changes the forces (and the potential), so forces are
+    /// recomputed and the energy baseline is re-measured.
+    pub fn set_params(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, params: NBodyParams) {
         assert!(params.softening > 0.0, "GPU gravity needs softening > 0");
-        if params.softening != self.params.softening || params.g != self.params.g {
+        let params = Self::usable(params, self.n);
+        let old = self.params;
+        if params.softening != old.softening || params.g != old.g || params.solver != old.solver {
             self.forces_ready = false;
             self.baseline = None;
         }
@@ -347,6 +416,19 @@ impl GpuNBody {
             0,
             bytemuck::bytes_of(&Self::uniform(self.n, self.n_src, params)),
         );
+        match (params.solver, &self.tree) {
+            (Solver::Tree { theta }, Some(tree)) => tree.set_params(
+                queue,
+                TreeUniform::new(self.n, theta, params.softening, params.g),
+            ),
+            _ => self.tree = Self::make_tree(device, self.n, &self.pos, &self.acc, params),
+        }
+    }
+
+    /// The solver in use (a tree request falls back to direct summation
+    /// outside the tree's particle range).
+    pub fn solver(&self) -> Solver {
+        self.params.solver
     }
 
     pub fn params(&self) -> NBodyParams {
@@ -413,19 +495,30 @@ impl GpuNBody {
                 label: Some("nbody"),
                 timestamp_writes,
             });
-            pass.set_bind_group(0, &self.bind_group, &[]);
             let p = &self.pipelines;
-            if first {
-                pass.set_pipeline(&p.forces);
-                pass.dispatch_workgroups(groups, 1, 1);
-            }
-            for _ in 0..steps {
-                for pipeline in [&p.kick_drift, &p.forces, &p.kick] {
-                    pass.set_pipeline(pipeline);
+            let forces = |pass: &mut wgpu::ComputePass<'_>| match &self.tree {
+                Some(tree) => tree.encode(pass),
+                None => {
+                    pass.set_bind_group(0, &self.bind_group, &[]);
+                    pass.set_pipeline(&p.forces);
                     pass.dispatch_workgroups(groups, 1, 1);
                 }
+            };
+            let run = |pass: &mut wgpu::ComputePass<'_>, pipeline: &wgpu::ComputePipeline| {
+                pass.set_bind_group(0, &self.bind_group, &[]);
+                pass.set_pipeline(pipeline);
+                pass.dispatch_workgroups(groups, 1, 1);
+            };
+            if first {
+                forces(&mut pass);
+            }
+            for _ in 0..steps {
+                run(&mut pass, &p.kick_drift);
+                forces(&mut pass);
+                run(&mut pass, &p.kick);
             }
             if measure {
+                pass.set_bind_group(0, &self.bind_group, &[]);
                 pass.set_pipeline(&p.reduce_partial);
                 pass.dispatch_workgroups(groups, 1, 1);
                 pass.set_pipeline(&p.reduce_final);
@@ -519,6 +612,17 @@ impl GpuNBody {
             vel: read(&staging[1]),
             acc: read(&staging[2]),
         }
+    }
+
+    /// Statistics of the last tree force evaluation, or None for direct
+    /// summation. Blocking; for tests and benchmarks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn tree_stats_blocking(
+        &self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> Option<TreeStats> {
+        Some(self.tree.as_ref()?.stats_blocking(device, queue))
     }
 }
 

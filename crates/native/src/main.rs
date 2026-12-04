@@ -3,21 +3,27 @@
 //!
 //! Usage: cargo run -p native --release -- [--scenario <file.json>]
 //!            [--scene <id>] [--integrator <id>] [--n <particles>] [--seed <seed>]
-//!            [--set <key>=<value>]... [--bench <seconds>]
+//!            [--set <key>=<value>]... [--solver auto|direct|tree] [--theta <θ>]
+//!            [--bench <seconds>]
+//!        cargo run -p native --release -- --tree-bench <N,N,…|default>
+//!            [--thetas <θ,θ,…>] [--scene <id>] [--set <key>=<value>]...
 //! Run with --help for the scenes and their parameters. Command-line options
 //! override the scenario file.
 //! Controls: drag to orbit, right/shift-drag to pan, scroll to zoom, click a
 //! body or galaxy center to follow it, F cycle what to follow, C recenter,
 //! Space pause, R reset, 1–5 switch integrator (few-body), ↑/↓ speed or
 //! steps per frame, B bloom on/off, T cycle tone mapping, D dark matter on/off,
+//! G cycle force solver (auto/direct/tree), [ and ] opening angle θ,
 //! S print the scenario as JSON, Esc quit.
 //! --bench runs for the given time, prints frame and GPU timings, and exits.
+//! --tree-bench times the Barnes–Hut and direct solvers on a GPU scene at
+//! each N and measures the tree's force error for each θ (no window).
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use render::{Gpu, Renderer, ToneMap, wgpu};
-use scene::{GPU_PRESETS, Scenario, Scene};
+use scene::{GPU_PRESETS, Scenario, Scene, Solver, SolverChoice};
 use sim_core::IntegratorKind;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -27,12 +33,16 @@ use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
 const USAGE: &str = "usage: native [--scenario <file.json>] [--scene <id>] [--integrator <id>] \
-                     [--n <particles>] [--seed <seed>] [--set <key>=<value>]... [--bench <seconds>]";
+                     [--n <particles>] [--seed <seed>] [--set <key>=<value>]...                      [--solver auto|direct|tree] [--theta <angle>] [--bench <seconds>]
+                            native --tree-bench <N,N,…|default> [--thetas <θ,θ,…>] [--scene <id>] [--set …]";
 
 struct Options {
     scenario: Scenario,
     bench: Option<f64>,
+    tree_bench: Option<treebench::TreeBench>,
 }
+
+mod treebench;
 
 fn print_catalog() {
     eprintln!("scenes:");
@@ -61,6 +71,8 @@ impl Options {
         let mut overrides = Scenario::default();
         let mut file: Option<Scenario> = None;
         let mut bench = None;
+        let mut tree_bench: Option<treebench::TreeBench> = None;
+        let mut thetas: Option<Vec<f32>> = None;
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             if arg == "--help" || arg == "-h" {
@@ -96,6 +108,34 @@ impl Options {
                         .unwrap_or_else(|| usage("--set takes key=number"));
                     overrides.params.insert(key.to_string(), v);
                 }
+                "--solver" => overrides.solver = Some(value),
+                "--theta" => {
+                    overrides.theta = Some(
+                        value
+                            .parse()
+                            .unwrap_or_else(|_| usage("--theta takes a number")),
+                    )
+                }
+                "--tree-bench" => {
+                    let mut tb = treebench::TreeBench::default();
+                    if value != "default" {
+                        tb.counts = value
+                            .split(',')
+                            .map(|v| v.trim().parse().ok().filter(|&n: &usize| n >= 2))
+                            .collect::<Option<_>>()
+                            .unwrap_or_else(|| usage("--tree-bench takes counts like 16384,65536"));
+                    }
+                    tree_bench = Some(tb);
+                }
+                "--thetas" => {
+                    thetas = Some(
+                        value
+                            .split(',')
+                            .map(|v| v.trim().parse().ok())
+                            .collect::<Option<_>>()
+                            .unwrap_or_else(|| usage("--thetas takes angles like 0.5,0.7")),
+                    )
+                }
                 "--bench" => {
                     bench = Some(
                         value
@@ -109,8 +149,13 @@ impl Options {
 
         // The file first, then command-line overrides; switching scene
         // drops the file's scene-specific settings.
+        let default_scene = if tree_bench.is_some() {
+            "plummer"
+        } else {
+            "figure8"
+        };
         let mut scenario = file.unwrap_or_else(|| Scenario {
-            scene: "figure8".into(),
+            scene: default_scene.into(),
             ..Scenario::default()
         });
         if !overrides.scene.is_empty() && overrides.scene != scenario.scene {
@@ -122,11 +167,23 @@ impl Options {
         scenario.integrator = overrides.integrator.or(scenario.integrator);
         scenario.n = overrides.n.or(scenario.n);
         scenario.seed = overrides.seed.or(scenario.seed);
+        scenario.solver = overrides.solver.or(scenario.solver);
+        scenario.theta = overrides.theta.or(scenario.theta);
         scenario.params.extend(overrides.params);
         if let Err(e) = Scene::from_scenario(&scenario) {
             usage(&e);
         }
-        Self { scenario, bench }
+        if let Some(tb) = &mut tree_bench {
+            tb.scenario = scenario.clone();
+            if let Some(t) = thetas {
+                tb.thetas = t;
+            }
+        }
+        Self {
+            scenario,
+            bench,
+            tree_bench,
+        }
     }
 }
 
@@ -191,6 +248,10 @@ impl Bench {
                 }
             }
             None => {}
+        }
+        if let Some(g) = s.scene.gpu_run() {
+            println!("solver     {}", solver_label(g));
+            println!("steps      {} per frame", g.steps_per_frame);
         }
     }
 }
@@ -264,9 +325,10 @@ impl App {
                 s.scene.speed,
             ),
             (None, Some(g)) => format!(
-                "{} · N {} · t {:.2} · |ΔE/E₀| {error} · 2K/|W| {} · {} steps/frame{paused}",
+                "{} · N {} · {} · t {:.2} · |ΔE/E₀| {error} · 2K/|W| {} · {} steps/frame{paused}",
                 s.scene.id(),
                 g.count(),
+                solver_label(g),
                 g.time(),
                 g.energies().map_or("…".to_string(), |(_, e)| format!(
                     "{:.3}",
@@ -373,6 +435,24 @@ impl ApplicationHandler for App {
                         s.scene.follow = None;
                         s.renderer.camera.target = Default::default();
                     }
+                    Key::Character(c) if c.eq_ignore_ascii_case("g") => {
+                        if let Some(g) = s.scene.gpu_run_mut() {
+                            let all = SolverChoice::ALL;
+                            let i = all
+                                .iter()
+                                .position(|&c| c == g.solver_choice())
+                                .unwrap_or(0);
+                            g.set_solver(all[(i + 1) % all.len()], g.theta());
+                            log::info!("solver: {}", solver_label(g));
+                        }
+                    }
+                    Key::Character(c @ ("[" | "]")) => {
+                        if let Some(g) = s.scene.gpu_run_mut() {
+                            let step = if c == "]" { 0.05 } else { -0.05 };
+                            g.set_solver(g.solver_choice(), g.theta() + step);
+                            log::info!("solver: {}", solver_label(g));
+                        }
+                    }
                     Key::Character(c) if c.eq_ignore_ascii_case("d") => {
                         let r = &mut s.renderer;
                         r.dark_brightness = if r.dark_brightness > 0.0 { 0.0 } else { 0.15 };
@@ -469,6 +549,18 @@ impl ApplicationHandler for App {
     }
 }
 
+/// "tree θ 0.50 (auto)", "direct".
+fn solver_label(g: &scene::GpuRun) -> String {
+    let what = match g.solver() {
+        Solver::Direct => "direct".to_string(),
+        Solver::Tree { theta } => format!("tree θ {theta:.2}"),
+    };
+    match g.solver_choice() {
+        SolverChoice::Auto => format!("{what} (auto)"),
+        _ => what,
+    }
+}
+
 fn log_follow(scene: &Scene) {
     match scene.follow {
         Some(k) => log::info!("following {}", scene.follow_options()[k]),
@@ -481,7 +573,12 @@ fn main() {
         env_logger::Env::default().default_filter_or("info,wgpu_core=warn,wgpu_hal=warn"),
     )
     .init();
+    let opts = Options::from_args();
+    if let Some(tb) = &opts.tree_bench {
+        treebench::run(tb);
+        return;
+    }
     let event_loop = EventLoop::new().expect("failed to create event loop");
-    let mut app = App::new(Options::from_args());
+    let mut app = App::new(opts);
     event_loop.run_app(&mut app).expect("event loop error");
 }

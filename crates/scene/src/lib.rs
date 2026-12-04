@@ -13,8 +13,12 @@ use sim_core::integrators::IntegratorKind;
 use sim_core::kepler;
 use sim_core::presets::{self, Preset};
 
-pub use gpu::{GPU_PRESETS, GpuPreset, GpuRun, ParamSpec};
+pub use gpu::{
+    AUTO_TREE_SOURCES, DEFAULT_THETA, GPU_PRESETS, GpuPreset, GpuRun, MAX_DIRECT_SOURCES,
+    ParamSpec, SolverChoice,
+};
 pub use scenario::Scenario;
+pub use sim_gpu::Solver;
 use trails::Trails;
 
 /// Seed used when a scenario does not give one.

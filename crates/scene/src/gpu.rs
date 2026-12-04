@@ -11,7 +11,7 @@ use sim_core::ic::disk::ExponentialDisk;
 use sim_core::ic::galaxy::{self, Galaxies, GalaxyModel, Orbit, Population, Restricted, Spin};
 use sim_core::ic::spherical::{self, Hernquist};
 use sim_core::{Particles, ic};
-use sim_gpu::{Energies, GpuNBody, NBodyParams};
+use sim_gpu::{Energies, GpuNBody, MAX_TREE_PARTICLES, NBodyParams, Solver};
 
 /// An adjustable initial-condition parameter. Changing one rebuilds the
 /// initial conditions and restarts the run.
@@ -42,6 +42,41 @@ const fn spec(
         default,
     }
 }
+
+/// Which force solver a GPU run uses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SolverChoice {
+    /// The tree for large self-gravitating systems, else direct summation.
+    #[default]
+    Auto,
+    Direct,
+    Tree,
+}
+
+impl SolverChoice {
+    pub const ALL: [SolverChoice; 3] = [Self::Auto, Self::Direct, Self::Tree];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Direct => "direct",
+            Self::Tree => "tree",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|s| s.id() == id)
+    }
+}
+
+/// Default Barnes–Hut opening angle.
+pub const DEFAULT_THETA: f64 = 0.5;
+/// `SolverChoice::Auto` uses the tree from this many gravitating bodies.
+pub const AUTO_TREE_SOURCES: usize = 65_536;
+/// Direct summation is refused above this many gravitating bodies (the
+/// tree is used instead): one force dispatch at 10⁶ takes seconds, long
+/// enough for the operating system to reset the GPU.
+pub const MAX_DIRECT_SOURCES: usize = 262_144;
 
 /// Parameter values in the order of a preset's specs.
 pub struct Params<'a> {
@@ -100,6 +135,9 @@ pub struct GpuPreset {
     /// Speed mapped to the hottest colour in `ColorMode::Speed`.
     pub speed_scale: f32,
     pub params: &'static [ParamSpec],
+    /// Test particles around a few point masses: forces cost O(N), so
+    /// large counts stay cheap.
+    pub restricted: bool,
     /// Build `n` particles from `seed` and the parameter values.
     pub build: fn(usize, u64, &Params) -> Built,
 }
@@ -112,10 +150,22 @@ impl GpuPreset {
     pub fn default_params(&self) -> Vec<f64> {
         self.params.iter().map(|p| p.default).collect()
     }
+
+    /// Steps per frame for `count` particles: one above 256k, where a tree
+    /// step takes tens of milliseconds, else the preset's choice.
+    pub fn default_steps(&self, count: usize) -> u32 {
+        if count > 262_144 && !self.restricted {
+            1
+        } else {
+            self.steps_per_frame
+        }
+    }
 }
 
 /// Particle counts offered for self-gravitating scenes, default first.
-const COUNTS: &[usize] = &[32_768, 4_096, 8_192, 16_384, 65_536, 131_072];
+const COUNTS: &[usize] = &[
+    32_768, 4_096, 8_192, 16_384, 65_536, 131_072, 262_144, 524_288, 1_048_576,
+];
 /// Test-particle counts for restricted encounters (forces cost O(N)).
 const RESTRICTED_COUNTS: &[usize] = &[131_072, 16_384, 32_768, 65_536, 262_144, 524_288, 1_048_576];
 /// Softening of the point masses in restricted encounters.
@@ -164,6 +214,7 @@ pub static GPU_PRESETS: &[GpuPreset] = &[
         color_mode: ColorMode::Speed,
         speed_scale: 1.2,
         params: &[],
+        restricted: false,
         build: |n, seed, _| Built::plain(ic::plummer_sphere(n, seed)),
     },
     GpuPreset {
@@ -182,6 +233,7 @@ pub static GPU_PRESETS: &[GpuPreset] = &[
         color_mode: ColorMode::Speed,
         speed_scale: 0.9,
         params: &[],
+        restricted: false,
         build: |n, seed, _| Built::plain(spherical::hernquist_sphere(n, seed)),
     },
     GpuPreset {
@@ -200,6 +252,7 @@ pub static GPU_PRESETS: &[GpuPreset] = &[
         color_mode: ColorMode::Tag,
         speed_scale: 2.0,
         params: &[],
+        restricted: false,
         build: |n, seed, _| {
             let p = ic::uniform_sphere(n, seed, 1.0, 0.05);
             // Mass fraction inside the starting radius, (r/R)³, so the
@@ -229,6 +282,7 @@ pub static GPU_PRESETS: &[GpuPreset] = &[
         color_mode: ColorMode::Tag,
         speed_scale: 1.0,
         params: GALAXY_PARAMS,
+        restricted: false,
         build: |n, seed, p| {
             let model = galaxy_model(
                 p.get("toomre_q"),
@@ -256,6 +310,7 @@ pub static GPU_PRESETS: &[GpuPreset] = &[
         color_mode: ColorMode::Tag,
         speed_scale: 1.0,
         params: encounter_params!(1.0, 1.0, 1.0, 5.0, 0.0, 0.0, 0.0, 0.0, 3.0, 2.0, 10.0),
+        restricted: true,
         build: build_restricted,
     },
     GpuPreset {
@@ -273,6 +328,7 @@ pub static GPU_PRESETS: &[GpuPreset] = &[
         color_mode: ColorMode::Tag,
         speed_scale: 1.0,
         params: encounter_params!(1.0, 1.0, 0.5, 4.0, 60.0, -30.0, 60.0, -30.0, 3.0, 2.0, 10.0),
+        restricted: true,
         build: build_restricted,
     },
     GpuPreset {
@@ -292,6 +348,7 @@ pub static GPU_PRESETS: &[GpuPreset] = &[
         color_mode: ColorMode::Tag,
         speed_scale: 1.0,
         params: encounter_params!(1.0, 3.0, 1.0, 20.0, 20.0, 0.0, 45.0, 90.0, 10.0, 8.0, 60.0),
+        restricted: false,
         build: build_merger,
     },
     GpuPreset {
@@ -308,6 +365,7 @@ pub static GPU_PRESETS: &[GpuPreset] = &[
         color_mode: ColorMode::Tag,
         speed_scale: 1.0,
         params: encounter_params!(0.3, 4.0, 0.8, 20.0, 30.0, 0.0, 0.0, 0.0, 10.0, 8.0, 60.0),
+        restricted: false,
         build: build_merger,
     },
 ];
@@ -454,7 +512,10 @@ pub struct GpuRun {
     pub steps_per_frame: u32,
     count: usize,
     values: Vec<f64>,
+    /// dt, softening, and the solver resolved from `solver` and `theta`.
     params: NBodyParams,
+    solver: SolverChoice,
+    theta: f64,
     built: Built,
     /// Gravitating particles: the first `sources` (the rest are massless).
     sources: usize,
@@ -490,17 +551,15 @@ impl GpuRun {
                 values: &values,
             },
         );
-        Self {
+        let mut run = Self {
             preset,
             seed,
-            steps_per_frame: preset.steps_per_frame,
+            steps_per_frame: preset.default_steps(count),
             count,
             values,
-            params: NBodyParams {
-                dt: preset.dt as f32,
-                softening: preset.softening as f32,
-                g: 1.0,
-            },
+            params: NBodyParams::direct(preset.dt as f32, preset.softening as f32),
+            solver: SolverChoice::Auto,
+            theta: DEFAULT_THETA,
             sources: built
                 .particles
                 .mass
@@ -511,12 +570,19 @@ impl GpuRun {
             nbody: None,
             params_dirty: false,
             rebind: true,
-        }
+        };
+        run.set_solver(SolverChoice::Auto, DEFAULT_THETA);
+        run
     }
 
     /// Particles (including any point masses of a restricted encounter).
     pub fn count(&self) -> usize {
         self.built.particles.len()
+    }
+
+    /// The initial conditions (on the CPU).
+    pub fn initial_particles(&self) -> &Particles {
+        &self.built.particles
     }
 
     /// The particle count the run was asked for (menu value).
@@ -541,15 +607,53 @@ impl GpuRun {
         };
         let s = self.preset.params[i];
         self.values[i] = value.clamp(s.min, s.max);
-        let keep = (self.steps_per_frame, self.params);
+        let keep = (self.steps_per_frame, self.params, self.solver, self.theta);
         *self = Self::new(
             self.preset,
             self.count,
             self.seed,
             Some(self.values.clone()),
         );
-        (self.steps_per_frame, self.params) = keep;
+        (self.steps_per_frame, self.params) = (keep.0, keep.1);
+        self.set_solver(keep.2, keep.3);
         true
+    }
+
+    /// Choose the force solver and the tree's opening angle θ (clamped to
+    /// 0.05–1); takes effect at the next frame without restarting. Direct
+    /// summation of more than [`MAX_DIRECT_SOURCES`] bodies uses the tree.
+    pub fn set_solver(&mut self, choice: SolverChoice, theta: f64) {
+        self.solver = choice;
+        self.theta = theta.clamp(0.05, 1.0);
+        let tree_ok = (2..=MAX_TREE_PARTICLES as usize).contains(&self.count());
+        let tree = match choice {
+            SolverChoice::Auto => {
+                tree_ok && !self.is_restricted() && self.sources >= AUTO_TREE_SOURCES
+            }
+            SolverChoice::Direct => tree_ok && self.sources > MAX_DIRECT_SOURCES,
+            SolverChoice::Tree => tree_ok,
+        };
+        self.params.solver = if tree {
+            Solver::Tree {
+                theta: self.theta as f32,
+            }
+        } else {
+            Solver::Direct
+        };
+        self.params_dirty = true;
+    }
+
+    pub fn solver_choice(&self) -> SolverChoice {
+        self.solver
+    }
+
+    pub fn theta(&self) -> f64 {
+        self.theta
+    }
+
+    /// The solver in use.
+    pub fn solver(&self) -> Solver {
+        self.params.solver
     }
 
     /// Change dt and softening without restarting (uploaded at the next frame).
@@ -624,7 +728,7 @@ impl GpuRun {
         }
         if self.params_dirty {
             if let Some(nb) = &mut self.nbody {
-                nb.set_params(&gpu.queue, self.params);
+                nb.set_params(&gpu.device, &gpu.queue, self.params);
             }
             self.params_dirty = false;
         }
@@ -703,6 +807,37 @@ mod tests {
         let merger = GpuRun::new(find("merger").unwrap(), 4096, 1, None);
         assert_eq!(merger.sources(), merger.count());
         assert_eq!(merger.tracked_labels().len(), 2);
+    }
+
+    #[test]
+    fn auto_solver_uses_the_tree_only_for_large_self_gravitating_runs() {
+        let small = GpuRun::new(find("plummer").unwrap(), 4096, 1, None);
+        assert_eq!(small.solver(), Solver::Direct);
+        let big = GpuRun::new(find("plummer").unwrap(), AUTO_TREE_SOURCES, 1, None);
+        assert_eq!(big.solver(), Solver::Tree { theta: 0.5 });
+        let restricted = GpuRun::new(find("toomre").unwrap(), 1 << 20, 1, None);
+        assert_eq!(
+            restricted.solver(),
+            Solver::Direct,
+            "two sources: direct is O(N)"
+        );
+        let mut huge = GpuRun::new(find("plummer").unwrap(), MAX_DIRECT_SOURCES + 1, 1, None);
+        huge.set_solver(SolverChoice::Direct, 0.5);
+        assert!(
+            matches!(huge.solver(), Solver::Tree { .. }),
+            "direct refused"
+        );
+
+        let mut run = GpuRun::new(find("galaxy").unwrap(), 4096, 1, None);
+        run.set_solver(SolverChoice::Tree, 0.7);
+        assert_eq!(run.solver(), Solver::Tree { theta: 0.7 });
+        run.set_value("toomre_q", 2.0);
+        assert_eq!(
+            run.solver_choice(),
+            SolverChoice::Tree,
+            "kept across rebuilds"
+        );
+        assert_eq!(run.theta(), 0.7);
     }
 
     #[test]

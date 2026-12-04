@@ -12,4 +12,5 @@ pollster = "1.0.3"
 render.workspace = true
 scene.workspace = true
 sim-core.workspace = true
+sim-gpu.workspace = true
 winit = "0.30"

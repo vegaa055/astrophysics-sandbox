@@ -2,7 +2,7 @@
 //! is available, e.g. on CI runners.
 
 use sim_core::{DVec3, System, ic};
-use sim_gpu::{Energies, GpuNBody, NBodyParams};
+use sim_gpu::{Energies, GpuNBody, NBodyParams, Solver};
 
 fn device() -> Option<(wgpu::Device, wgpu::Queue)> {
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
@@ -62,16 +62,7 @@ const EPS: f64 = 0.05;
 fn forces_and_energies_match_the_f64_cpu_reference() {
     let (device, queue) = gpu_or_skip!();
     let p = ic::plummer_sphere(4096, 3);
-    let mut nb = GpuNBody::new(
-        &device,
-        &p,
-        None,
-        NBodyParams {
-            dt: 0.01,
-            softening: EPS as f32,
-            g: 1.0,
-        },
-    );
+    let mut nb = GpuNBody::new(&device, &p, None, NBodyParams::direct(0.01, EPS as f32));
     run(&mut nb, &device, &queue, 0); // initial forces + baseline
     let gpu = nb.read_state_blocking(&device, &queue);
 
@@ -115,11 +106,7 @@ fn plummer_sphere_stays_in_virial_equilibrium() {
         &device,
         &p,
         None,
-        NBodyParams {
-            dt: 1.0 / 200.0,
-            softening: EPS as f32,
-            g: 1.0,
-        },
+        NBodyParams::direct(1.0 / 200.0, EPS as f32),
     );
     run(&mut nb, &device, &queue, 0);
     let base = nb.baseline().unwrap();
@@ -155,17 +142,13 @@ fn plummer_sphere_stays_in_virial_equilibrium() {
 fn changing_softening_remeasures_the_baseline() {
     let (device, queue) = gpu_or_skip!();
     let p = ic::plummer_sphere(512, 2);
-    let mut params = NBodyParams {
-        dt: 0.01,
-        softening: 0.05,
-        g: 1.0,
-    };
+    let mut params = NBodyParams::direct(0.01, 0.05);
     let mut nb = GpuNBody::new(&device, &p, None, params);
     run(&mut nb, &device, &queue, 0);
     let b0 = nb.baseline().unwrap();
     run(&mut nb, &device, &queue, 10);
     params.softening = 0.2;
-    nb.set_params(&queue, params);
+    nb.set_params(&device, &queue, params);
     assert!(nb.baseline().is_none());
     run(&mut nb, &device, &queue, 10); // re-measures before stepping
     let b1 = nb.baseline().unwrap();
@@ -206,11 +189,7 @@ fn restricted_encounter_matches_the_cpu_and_tracks_nuclei() {
         &device,
         &gal.particles,
         None,
-        NBodyParams {
-            dt: dt as f32,
-            softening: eps as f32,
-            g: 1.0,
-        },
+        NBodyParams::direct(dt as f32, eps as f32),
     );
     assert_eq!(nb.sources(), 2);
     nb.set_tracked(&device, &gal.nuclei);
@@ -249,4 +228,193 @@ fn restricted_encounter_matches_the_cpu_and_tracks_nuclei() {
         let d = DVec3::new(t[0] as f64, t[1] as f64, t[2] as f64) - x;
         assert!(d.length() < 1e-4, "nucleus {k} tracked at {t:?}, CPU {x}");
     }
+}
+
+/// Accelerations from one force evaluation of `p` with `solver`.
+fn forces(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    p: &sim_core::Particles,
+    solver: Solver,
+) -> (GpuNBody, Vec<[f32; 4]>) {
+    let mut nb = GpuNBody::new(
+        device,
+        p,
+        None,
+        NBodyParams {
+            solver,
+            ..NBodyParams::direct(0.01, EPS as f32)
+        },
+    );
+    run(&mut nb, device, queue, 0);
+    let acc = nb.read_state_blocking(device, queue).acc;
+    (nb, acc)
+}
+
+/// Relative acceleration errors |a − a_ref| / |a_ref|, sorted, and the
+/// relative potential errors, sorted.
+fn errors(acc: &[[f32; 4]], reference: &[[f32; 4]]) -> (Vec<f64>, Vec<f64>) {
+    let v = |a: &[f32; 4]| DVec3::new(a[0] as f64, a[1] as f64, a[2] as f64);
+    let mut da: Vec<f64> = acc
+        .iter()
+        .zip(reference)
+        .map(|(a, r)| (v(a) - v(r)).length() / v(r).length())
+        .collect();
+    let mut dphi: Vec<f64> = acc
+        .iter()
+        .zip(reference)
+        .map(|(a, r)| ((a[3] - r[3]) / r[3]).abs() as f64)
+        .collect();
+    da.sort_by(f64::total_cmp);
+    dphi.sort_by(f64::total_cmp);
+    (da, dphi)
+}
+
+fn quantile(sorted: &[f64], q: f64) -> f64 {
+    sorted[((sorted.len() - 1) as f64 * q) as usize]
+}
+
+#[test]
+fn tree_forces_converge_to_direct_summation() {
+    let (device, queue) = gpu_or_skip!();
+    let p = ic::plummer_sphere(20_000, 5);
+    let (_, direct) = forces(&device, &queue, &p, Solver::Direct);
+    let mut last = f64::MAX;
+    for theta in [1.0, 0.7, 0.5, 0.3, 0.1] {
+        let (nb, acc) = forces(&device, &queue, &p, Solver::Tree { theta });
+        let stats = nb.tree_stats_blocking(&device, &queue).unwrap();
+        assert_eq!(stats.nodes, p.len() as u32 - 1);
+        let (da, dphi) = errors(&acc, &direct);
+        let (median, p99) = (quantile(&da, 0.5), quantile(&da, 0.99));
+        println!(
+            "θ = {theta}: |Δa|/|a| median {median:.2e}, 99% {p99:.2e}; |Δφ/φ| median {:.2e}; {:.0} interactions/particle",
+            quantile(&dphi, 0.5),
+            stats.interactions_per_particle
+        );
+        assert!(median < last, "error must fall with θ");
+        last = median;
+        if theta <= 0.5 {
+            assert!(median < 5e-3, "θ = {theta}: median {median:e}");
+        }
+    }
+    assert!(last < 1e-4, "θ = 0.1 is nearly exact: {last:e}");
+}
+
+/// Small and awkward sizes, and many particles sharing a position (equal
+/// Morton keys, so the tree splits on the index tie-break).
+#[test]
+fn tree_handles_small_counts_and_duplicate_positions() {
+    let (device, queue) = gpu_or_skip!();
+    let mut cases: Vec<sim_core::Particles> = [2usize, 3, 255, 256, 257, 1000]
+        .iter()
+        .map(|&n| ic::plummer_sphere(n, n as u64))
+        .collect();
+    // 3000 particles on 27 lattice points, plus a few loners.
+    let mut dup = ic::plummer_sphere(3010, 9);
+    for (i, x) in dup.pos.iter_mut().take(3000).enumerate() {
+        let c = |k: usize| ((i / k) % 3) as f64 - 1.0;
+        *x = DVec3::new(c(1), c(3), c(9));
+    }
+    cases.push(dup);
+    for (k, p) in cases.iter().enumerate() {
+        let lattice = k == cases.len() - 1;
+        let (_, direct) = forces(&device, &queue, p, Solver::Direct);
+        for theta in [0.5, 0.1] {
+            let (nb, acc) = forces(&device, &queue, p, Solver::Tree { theta });
+            assert_eq!(
+                nb.tree_stats_blocking(&device, &queue).map(|s| s.nodes),
+                Some(p.len() as u32 - 1),
+                "n = {}",
+                p.len()
+            );
+            let (da, _) = errors(&acc, &direct);
+            let median = quantile(&da, 0.5);
+            println!(
+                "n = {}{}, θ = {theta}: median {median:.2e}, max {:.2e}",
+                p.len(),
+                if lattice { " (lattice)" } else { "" },
+                da[da.len() - 1]
+            );
+            // Point masses on a lattice are the monopole's worst case (the
+            // quadrupole errors all line up), so only demand convergence.
+            let limit = if theta < 0.2 {
+                2e-3
+            } else if lattice {
+                5e-2
+            } else {
+                5e-3
+            };
+            assert!(
+                median < limit,
+                "n = {}, θ = {theta}: median {median:e}",
+                p.len()
+            );
+        }
+    }
+}
+
+#[test]
+fn tree_conserves_energy_in_a_plummer_sphere() {
+    let (device, queue) = gpu_or_skip!();
+    let p = ic::plummer_sphere(16_384, 21);
+    let mut nb = GpuNBody::new(
+        &device,
+        &p,
+        None,
+        NBodyParams {
+            solver: Solver::Tree { theta: 0.5 },
+            ..NBodyParams::direct(1.0 / 200.0, EPS as f32)
+        },
+    );
+    run(&mut nb, &device, &queue, 0);
+    let base = nb.baseline().unwrap();
+    let mut worst = 0.0f64;
+    let mut q = (f64::MAX, f64::MIN);
+    for _ in 0..20 {
+        run(&mut nb, &device, &queue, 50);
+        let e = nb.latest().unwrap();
+        worst = worst.max(e.energy_error(&base));
+        let v = e.virial_ratio();
+        q = (q.0.min(v), q.1.max(v));
+    }
+    println!(
+        "t = {:.1}: max |dE/E| = {worst:.2e}, 2K/|W| in [{:.3}, {:.3}]",
+        nb.time(),
+        q.0,
+        q.1
+    );
+    assert!(worst < 5e-3, "energy error {worst:e}");
+    assert!(q.0 > 0.9 && q.1 < 1.1);
+}
+
+#[test]
+fn switching_solver_recomputes_forces() {
+    let (device, queue) = gpu_or_skip!();
+    let p = ic::plummer_sphere(4096, 8);
+    let mut params = NBodyParams::direct(0.01, EPS as f32);
+    let mut nb = GpuNBody::new(&device, &p, None, params);
+    // The first encode after creation or a solver change only computes
+    // forces and measures the baseline; the second steps.
+    run(&mut nb, &device, &queue, 0);
+    run(&mut nb, &device, &queue, 5);
+    params.solver = Solver::Tree { theta: 3.0 };
+    nb.set_params(&device, &queue, params);
+    assert_eq!(nb.solver(), Solver::Tree { theta: 1.0 }, "θ clamped");
+    assert!(nb.baseline().is_none());
+    run(&mut nb, &device, &queue, 5);
+    assert!(nb.baseline().is_some());
+    run(&mut nb, &device, &queue, 5);
+    assert_eq!(
+        nb.tree_stats_blocking(&device, &queue).map(|s| s.nodes),
+        Some(4095)
+    );
+    params.solver = Solver::Direct;
+    nb.set_params(&device, &queue, params);
+    run(&mut nb, &device, &queue, 5);
+    run(&mut nb, &device, &queue, 5);
+    assert_eq!(
+        nb.tree_stats_blocking(&device, &queue).map(|s| s.nodes),
+        None
+    );
+    assert!((nb.time() - 0.15).abs() < 1e-6, "t = {}", nb.time());
 }

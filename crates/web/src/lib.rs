@@ -5,7 +5,7 @@
 #[cfg(target_arch = "wasm32")]
 mod app {
     use render::{Gpu, Renderer, ToneMap, wgpu};
-    use scene::{Scenario, Scene};
+    use scene::{Scenario, Scene, Solver, SolverChoice};
     use sim_core::IntegratorKind;
     use wasm_bindgen::prelude::*;
     use web_sys::HtmlCanvasElement;
@@ -353,6 +353,42 @@ mod app {
             if let Some(g) = self.scene.gpu_run_mut() {
                 g.set_params(dt, softening);
             }
+        }
+
+        /// GPU scenes: the chosen force solver, `auto`, `direct` or `tree`.
+        #[wasm_bindgen(getter)]
+        pub fn solver(&self) -> Option<String> {
+            Some(self.scene.gpu_run()?.solver_choice().id().to_string())
+        }
+
+        /// GPU scenes: the solver in use, `direct` or `tree` (what `auto`
+        /// picked).
+        #[wasm_bindgen(getter)]
+        pub fn solver_in_use(&self) -> Option<String> {
+            Some(
+                match self.scene.gpu_run()?.solver() {
+                    Solver::Direct => "direct",
+                    Solver::Tree { .. } => "tree",
+                }
+                .to_string(),
+            )
+        }
+
+        /// GPU scenes: the Barnes–Hut opening angle θ.
+        #[wasm_bindgen(getter)]
+        pub fn theta(&self) -> f64 {
+            self.scene.gpu_run().map_or(0.0, |g| g.theta())
+        }
+
+        /// Choose the force solver (`auto`, `direct` or `tree`) and θ;
+        /// takes effect next frame without restarting.
+        pub fn set_solver(&mut self, id: &str, theta: f64) -> Result<(), JsError> {
+            let choice = SolverChoice::from_id(id)
+                .ok_or_else(|| JsError::new(&format!("unknown solver {id:?}")))?;
+            if let Some(g) = self.scene.gpu_run_mut() {
+                g.set_solver(choice, theta);
+            }
+            Ok(())
         }
 
         // ---- following ----
