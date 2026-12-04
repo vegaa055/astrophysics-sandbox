@@ -48,7 +48,11 @@ body {
 #panel[hidden],
 #panel section[hidden],
 #panel [data-few][hidden],
-#panel [data-gpu][hidden] {
+#panel [data-gpu][hidden],
+#panel [data-watch][hidden],
+#panel [data-selfgrav][hidden],
+#panel [data-restricted][hidden],
+#panel fieldset[hidden] {
   display: none;
 }
 
@@ -90,9 +94,48 @@ body {
   margin: 4px 0;
 }
 
-.row > span {
+.row > span,
+.row > label {
   flex: 0 0 84px;
   color: var(--text-secondary);
+}
+
+.row button {
+  padding: 2px 8px;
+}
+
+fieldset {
+  min-width: 0;
+  margin: 6px 0;
+  padding: 2px 8px 4px;
+  border: 1px solid rgb(255 255 255 / 0.08);
+  border-radius: 4px;
+}
+
+fieldset .row > span {
+  flex-basis: 76px;
+}
+
+fieldset .row output {
+  flex-basis: 36px;
+}
+
+legend {
+  padding: 0 4px;
+  color: var(--text-primary);
+}
+
+.scenario button {
+  flex: 1;
+}
+
+#notice {
+  margin: -2px 0 6px;
+  color: var(--text-secondary);
+}
+
+#notice.error {
+  color: #f0b46a;
 }
 
 .row select,

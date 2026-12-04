@@ -35,6 +35,8 @@ struct ParamsUniform {
     dt: f32,
     eps2: f32,
     g: f32,
+    n_src: u32,
+    _pad: [u32; 3],
 }
 
 /// Global quantities reduced on the GPU (summed in f32).
@@ -107,9 +109,12 @@ pub struct GpuNBody {
     forces_ready: bool,
     time: f64,
     steps: u64,
+    /// Bodies `0..n_src` attract; the rest are massless.
+    n_src: u32,
     readback: Arc<AtomicU8>,
     /// A sums copy was encoded in the frame being built.
     copy_encoded: bool,
+    tracked: Tracked,
     pending_time: f64,
     baseline: Option<Energies>,
     latest: Option<Energies>,
@@ -118,6 +123,10 @@ pub struct GpuNBody {
 impl GpuNBody {
     /// Upload `particles`. `tags`, if given, is stored per particle in `vel.w`
     /// for the renderer (e.g. a population index); otherwise 0.
+    ///
+    /// Massless particles are test particles. Put massive ones first: only
+    /// particles up to the last massive one are treated as sources, so a
+    /// restricted run (a few masses, many test particles) costs O(N).
     pub fn new(
         device: &wgpu::Device,
         particles: &Particles,
@@ -126,6 +135,11 @@ impl GpuNBody {
     ) -> Self {
         let n = particles.len();
         assert!(n > 0, "GpuNBody needs at least one particle");
+        let n_src = particles
+            .mass
+            .iter()
+            .rposition(|&m| m != 0.0)
+            .map_or(0, |i| i + 1) as u32;
         assert!(params.softening > 0.0, "GPU gravity needs softening > 0");
         let pos: Vec<[f32; 4]> = (0..n)
             .map(|i| {
@@ -173,7 +187,7 @@ impl GpuNBody {
         });
         let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("nbody params"),
-            contents: bytemuck::bytes_of(&Self::uniform(n as u32, params)),
+            contents: bytemuck::bytes_of(&Self::uniform(n as u32, n_src, params)),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
 
@@ -276,21 +290,47 @@ impl GpuNBody {
             forces_ready: false,
             time: 0.0,
             steps: 0,
+            n_src,
             readback: Arc::new(AtomicU8::new(IDLE)),
             copy_encoded: false,
+            tracked: Tracked::new(device, &[]),
             pending_time: 0.0,
             baseline: None,
             latest: None,
         }
     }
 
-    fn uniform(n: u32, p: NBodyParams) -> ParamsUniform {
+    fn uniform(n: u32, n_src: u32, p: NBodyParams) -> ParamsUniform {
         ParamsUniform {
             n,
             dt: p.dt,
             eps2: p.softening * p.softening,
             g: p.g,
+            n_src,
+            _pad: [0; 3],
         }
+    }
+
+    /// Number of gravitating bodies (the rest are test particles).
+    pub fn sources(&self) -> u32 {
+        self.n_src
+    }
+
+    /// Read back the positions of these particles every frame (asynchronously),
+    /// e.g. galaxy nuclei for the camera to follow.
+    pub fn set_tracked(&mut self, device: &wgpu::Device, indices: &[usize]) {
+        let indices: Vec<u32> = indices
+            .iter()
+            .filter(|&&i| i < self.n as usize)
+            .map(|&i| i as u32)
+            .collect();
+        self.tracked = Tracked::new(device, &indices);
+    }
+
+    /// Latest positions of the tracked particles, in `set_tracked` order
+    /// (empty until the first readback lands).
+    pub fn tracked_positions(&self) -> &[[f32; 3]] {
+        &self.tracked.positions
     }
 
     /// Change dt, softening or G without restarting. A softening change
@@ -305,7 +345,7 @@ impl GpuNBody {
         queue.write_buffer(
             &self.params_buf,
             0,
-            bytemuck::bytes_of(&Self::uniform(self.n, params)),
+            bytemuck::bytes_of(&Self::uniform(self.n, self.n_src, params)),
         );
     }
 
@@ -400,12 +440,14 @@ impl GpuNBody {
             self.copy_encoded = true;
             self.pending_time = self.time;
         }
+        self.tracked.encode(encoder, &self.pos);
         steps
     }
 
     /// Start the asynchronous readback of the measurement encoded this frame.
     /// Call after the command buffer from [`encode`](Self::encode) is submitted.
     pub fn after_submit(&mut self) {
+        self.tracked.after_submit();
         if !self.copy_encoded {
             return;
         }
@@ -420,6 +462,7 @@ impl GpuNBody {
     /// Pick up a finished readback, if any. Called by `encode`; call it
     /// yourself to refresh [`latest`](Self::latest) between encodes.
     pub fn collect(&mut self) -> Option<Energies> {
+        self.tracked.collect();
         if self.readback.load(Ordering::Acquire) != READY {
             return None;
         }
@@ -488,4 +531,70 @@ pub struct GpuState {
     pub vel: Vec<[f32; 4]>,
     /// (ax, ay, az, φ)
     pub acc: Vec<[f32; 4]>,
+}
+
+/// Asynchronous per-frame readback of a few particles' positions.
+struct Tracked {
+    indices: Vec<u32>,
+    staging: Option<wgpu::Buffer>,
+    state: Arc<AtomicU8>,
+    encoded: bool,
+    positions: Vec<[f32; 3]>,
+}
+
+impl Tracked {
+    fn new(device: &wgpu::Device, indices: &[u32]) -> Self {
+        let staging = (!indices.is_empty()).then(|| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("tracked positions readback"),
+                size: 16 * indices.len() as u64,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+        Self {
+            indices: indices.to_vec(),
+            staging,
+            state: Arc::new(AtomicU8::new(IDLE)),
+            encoded: false,
+            positions: Vec::new(),
+        }
+    }
+
+    fn encode(&mut self, encoder: &mut wgpu::CommandEncoder, pos: &wgpu::Buffer) {
+        let Some(staging) = &self.staging else { return };
+        if self.state.load(Ordering::Acquire) != IDLE {
+            return;
+        }
+        for (slot, &i) in self.indices.iter().enumerate() {
+            encoder.copy_buffer_to_buffer(pos, 16 * i as u64, staging, 16 * slot as u64, Some(16));
+        }
+        self.encoded = true;
+    }
+
+    fn after_submit(&mut self) {
+        let Some(staging) = &self.staging else { return };
+        if !self.encoded {
+            return;
+        }
+        self.encoded = false;
+        self.state.store(MAPPING, Ordering::Release);
+        let state = self.state.clone();
+        staging.map_async(wgpu::MapMode::Read, .., move |r| {
+            state.store(if r.is_ok() { READY } else { IDLE }, Ordering::Release);
+        });
+    }
+
+    fn collect(&mut self) {
+        let Some(staging) = &self.staging else { return };
+        if self.state.load(Ordering::Acquire) != READY {
+            return;
+        }
+        if let Ok(view) = staging.get_mapped_range(..) {
+            let data: &[[f32; 4]] = bytemuck::cast_slice(&view);
+            self.positions = data.iter().map(|p| [p[0], p[1], p[2]]).collect();
+        }
+        staging.unmap();
+        self.state.store(IDLE, Ordering::Release);
+    }
 }

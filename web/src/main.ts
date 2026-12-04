@@ -2,7 +2,10 @@ import init, { App } from "./wasm/sandbox.js";
 import { EnergyPlot, formatTime } from "./energy-plot";
 
 const DEFAULT_SCENE = "figure8";
-const SEED = 1n;
+const DEFAULT_SEED = 1n;
+/** Click-to-follow: how close (CSS pixels) a click must land, and how far the pointer may move before it counts as a drag. */
+const PICK_RADIUS = 16;
+const CLICK_SLOP = 4;
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const canvas = $<HTMLCanvasElement>("view");
@@ -19,6 +22,19 @@ const ui = {
   speed: $<HTMLInputElement>("speed"),
   speedValue: $<HTMLOutputElement>("speed-value"),
   count: $<HTMLSelectElement>("count"),
+  seed: $<HTMLInputElement>("seed"),
+  reseed: $<HTMLButtonElement>("reseed"),
+  icParams: $<HTMLFieldSetElement>("ic-params"),
+  icParamRows: $("ic-param-rows"),
+  follow: $<HTMLSelectElement>("follow"),
+  recenter: $<HTMLButtonElement>("recenter"),
+  save: $<HTMLButtonElement>("save"),
+  load: $<HTMLButtonElement>("load"),
+  loadFile: $<HTMLInputElement>("load-file"),
+  copyLink: $<HTMLButtonElement>("copy-link"),
+  notice: $("notice"),
+  dark: $<HTMLInputElement>("dark"),
+  darkValue: $<HTMLOutputElement>("dark-value"),
   steps: $<HTMLInputElement>("steps"),
   stepsValue: $<HTMLOutputElement>("steps-value"),
   gpuDt: $<HTMLInputElement>("gpu-dt"),
@@ -37,6 +53,10 @@ const ui = {
     energy: $("stat-energy"),
     angmom: $("stat-angmom"),
     virial: $("stat-virial"),
+    sources: $("stat-sources"),
+    watchE: $("stat-watch-e"),
+    watchEmax: $("stat-watch-emax"),
+    watchInc: $("stat-watch-inc"),
   },
   perf: {
     adapter: $("perf-adapter"),
@@ -82,22 +102,35 @@ const fmtExp = (x: number | undefined) => (x === undefined ? "…" : x === 0 ? "
 const fmtMs = (x: number | undefined) => (x === undefined ? "n/a" : `${x.toFixed(2)} ms`);
 const fmtCount = (n: number) => (n % 1024 === 0 ? `${n / 1024}k` : n.toLocaleString());
 
-/** URL state: ?scene=…&integrator=… (few-body) or ?scene=…&n=… (GPU). */
-const params = new URLSearchParams(location.search);
+const errorText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** The URL always holds the current scenario (scene, seed, changed settings), so it can be shared. */
 function writeUrl(app: App) {
-  const url = new URL(location.href);
-  url.search = "";
-  url.searchParams.set("scene", app.scene_id);
-  if (app.is_few_body && app.integrator) url.searchParams.set("integrator", app.integrator);
-  if (app.is_gpu) url.searchParams.set("n", String(app.count));
-  history.replaceState(null, "", url);
+  history.replaceState(null, "", `?${app.scenario_query}`);
 }
 
-/** ?n=… for GPU scenes; 0 means the scene's default. */
-function requestedCount(): number {
-  const n = Number(params.get("n"));
-  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 1 << 20) : 0;
+let noticeTimer: number | undefined;
+/** A short message under the scenario buttons. */
+function notify(text: string, error = false) {
+  ui.notice.textContent = text;
+  ui.notice.className = error ? "error" : "";
+  ui.notice.hidden = false;
+  clearTimeout(noticeTimer);
+  noticeTimer = window.setTimeout(() => (ui.notice.hidden = true), error ? 8000 : 2500);
 }
+
+interface ParamSpec {
+  key: string;
+  label: string;
+  min: number;
+  max: number;
+  step: number;
+  default: number;
+  value: number;
+}
+
+/** Up to 3 significant digits, without trailing zeros. */
+const fmtValue = (v: number) => String(Number(v.toPrecision(3)));
 
 /** Fill the particle-count menu for a GPU scene, selecting `selected`. */
 function fillCounts(sceneId: string, selected: number) {
@@ -120,18 +153,19 @@ async function main() {
 
   fitCanvas(maxDim);
   const sceneIds = App.scene_ids();
-  const sceneParam = params.get("scene");
-  const initialScene = sceneParam && sceneIds.includes(sceneParam) ? sceneParam : DEFAULT_SCENE;
 
   let app: App;
   try {
-    app = await App.create(canvas, initialScene, requestedCount(), SEED);
+    app = await App.create(canvas, DEFAULT_SCENE, 0, DEFAULT_SEED);
   } catch (e) {
-    fail(`Could not start the renderer: ${e instanceof Error ? e.message : String(e)}`);
+    fail(`Could not start the renderer: ${errorText(e)}`);
   }
-  const integratorParam = params.get("integrator");
-  if (app.is_few_body && integratorParam && App.integrator_ids().includes(integratorParam)) {
-    app.set_integrator(integratorParam, undefined);
+  // A scenario in the URL (a shared link) replaces the default scene.
+  let urlError: string | undefined;
+  try {
+    app.load_scenario_query(location.search);
+  } catch (e) {
+    urlError = `Link not loaded: ${errorText(e)}`;
   }
 
   const plot = new EnergyPlot($<HTMLCanvasElement>("energy-plot"), $("plot-tooltip"));
@@ -144,8 +178,71 @@ async function main() {
   const showKind = () => {
     ui.fewControls.hidden = !app.is_few_body;
     ui.gpuControls.hidden = !app.is_gpu;
+    const watch = app.watch_e !== undefined;
     for (const el of document.querySelectorAll<HTMLElement>("[data-few]")) el.hidden = !app.is_few_body;
     for (const el of document.querySelectorAll<HTMLElement>("[data-gpu]")) el.hidden = !app.is_gpu;
+    for (const el of document.querySelectorAll<HTMLElement>("[data-watch]")) el.hidden = !watch;
+    // Restricted encounters: test particles feel only a few point masses, whose
+    // (parabolic) orbit has E ≈ 0, so relative energy error means nothing.
+    const sources = app.sources;
+    const restricted = app.is_gpu && sources < app.count;
+    for (const el of document.querySelectorAll<HTMLElement>("[data-restricted]")) el.hidden = !restricted;
+    for (const el of document.querySelectorAll<HTMLElement>("[data-selfgrav]")) {
+      el.hidden = restricted || (el.dataset.gpu !== undefined && !app.is_gpu);
+    }
+    ui.stat.sources.textContent = `${sources} of ${app.count.toLocaleString()}`;
+  };
+
+  // Initial-condition sliders, built from the scene's parameter list. Rows
+  // are rebuilt only when the scene changes, so a slider keeps focus.
+  let paramSignature = "";
+  const syncParams = () => {
+    const specs: ParamSpec[] = JSON.parse(app.param_specs);
+    const signature = `${app.scene_id}:${specs.map((s) => s.key).join(",")}`;
+    ui.icParams.hidden = specs.length === 0;
+    if (signature !== paramSignature) {
+      paramSignature = signature;
+      ui.icParamRows.replaceChildren(
+        ...specs.map((spec) => {
+          const row = document.createElement("label");
+          row.className = "row";
+          row.title = `default ${fmtValue(spec.default)}`;
+          const name = document.createElement("span");
+          name.textContent = spec.label;
+          const input = document.createElement("input");
+          input.type = "range";
+          Object.assign(input, { min: String(spec.min), max: String(spec.max), step: String(spec.step) });
+          input.dataset.key = spec.key;
+          const out = document.createElement("output");
+          input.addEventListener("input", () => (out.textContent = fmtValue(Number(input.value))));
+          // Rebuilding the initial conditions takes a moment: only on release.
+          input.addEventListener("change", () => {
+            app.set_param_value(spec.key, Number(input.value));
+            restartRun();
+          });
+          row.append(name, input, out);
+          return row;
+        }),
+      );
+    }
+    for (const spec of specs) {
+      const input = ui.icParamRows.querySelector<HTMLInputElement>(`input[data-key="${spec.key}"]`);
+      if (!input) continue;
+      input.value = String(spec.value);
+      (input.nextElementSibling as HTMLOutputElement).textContent = fmtValue(spec.value);
+    }
+  };
+
+  // What the camera can follow; refilled when the scene changes.
+  let followSignature = "";
+  const syncFollow = () => {
+    const options = app.follow_options();
+    const signature = `${app.scene_id}:${options.join("|")}`;
+    if (signature !== followSignature) {
+      followSignature = signature;
+      ui.follow.replaceChildren(new Option("nothing", ""), ...options.map((label, i) => new Option(label, String(i))));
+    }
+    ui.follow.value = app.follow === undefined ? "" : String(app.follow);
   };
   const refreshPanel = () => {
     ui.scene.value = app.scene_id;
@@ -160,12 +257,15 @@ async function main() {
       ui.speedValue.textContent = `${app.speed.toPrecision(2)} t/s`;
     }
     if (app.is_gpu) {
-      fillCounts(app.scene_id, app.count);
+      fillCounts(app.scene_id, app.requested_count);
+      ui.seed.value = String(app.seed ?? "");
       ui.steps.value = String(app.steps_per_frame);
       ui.stepsValue.textContent = String(app.steps_per_frame);
       ui.gpuDt.value = String(Number(app.gpu_dt.toPrecision(4)));
       ui.softening.value = String(Number(app.softening.toPrecision(4)));
     }
+    syncParams();
+    syncFollow();
     ui.pause.textContent = app.paused ? "Play" : "Pause";
     writeUrl(app);
   };
@@ -175,19 +275,77 @@ async function main() {
     ui.bloom.value = String(app.bloom);
     ui.bloomValue.textContent = app.bloom === 0 ? "off" : app.bloom.toFixed(2);
     ui.tonemap.value = app.tonemap;
+    ui.dark.value = String(app.dark_matter);
+    ui.darkValue.textContent = app.dark_matter === 0 ? "hidden" : app.dark_matter.toFixed(2);
   };
+  let maxWatchE = 0;
   const restartRun = () => {
     plot.reset();
+    maxWatchE = 0;
     refreshPanel();
+  };
+  /** Run `action`, reporting a thrown error under the scenario buttons. */
+  const attempt = (action: () => void) => {
+    try {
+      action();
+      restartRun();
+    } catch (e) {
+      notify(errorText(e), true);
+    }
   };
 
   ui.scene.addEventListener("change", () => {
-    app.load_scene(ui.scene.value, 0, SEED);
+    app.load_scene(ui.scene.value, 0, DEFAULT_SEED);
     restartRun();
   });
-  ui.count.addEventListener("change", () => {
-    app.load_scene(app.scene_id, Number(ui.count.value), SEED);
-    restartRun();
+  ui.count.addEventListener("change", () => attempt(() => app.rebuild(Number(ui.count.value), undefined)));
+  ui.seed.addEventListener("change", () => {
+    const text = ui.seed.value.trim();
+    if (!/^\d+$/.test(text)) return refreshPanel();
+    attempt(() => app.rebuild(undefined, BigInt(text) & 0xffff_ffff_ffff_ffffn));
+  });
+  ui.reseed.addEventListener("click", () => {
+    const seed = BigInt(crypto.getRandomValues(new Uint32Array(1))[0]);
+    attempt(() => app.rebuild(undefined, seed));
+  });
+
+  ui.follow.addEventListener("change", () => {
+    app.follow = ui.follow.value === "" ? undefined : Number(ui.follow.value);
+  });
+  const recenter = () => {
+    app.recenter();
+    ui.follow.value = "";
+  };
+  ui.recenter.addEventListener("click", recenter);
+
+  // ---- scenarios: file save/load and shareable links ----
+  ui.save.addEventListener("click", () => {
+    const blob = new Blob([app.scenario_json + "\n"], { type: "application/json" });
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(blob);
+    a.download = `${app.scene_id}.scenario.json`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  });
+  ui.load.addEventListener("click", () => ui.loadFile.click());
+  ui.loadFile.addEventListener("change", async () => {
+    const file = ui.loadFile.files?.[0];
+    ui.loadFile.value = "";
+    if (!file) return;
+    const text = await file.text();
+    attempt(() => {
+      app.load_scenario_json(text);
+      notify(`Loaded ${file.name}`);
+    });
+  });
+  ui.copyLink.addEventListener("click", async () => {
+    writeUrl(app);
+    try {
+      await navigator.clipboard.writeText(location.href);
+      notify("Link copied");
+    } catch {
+      notify("Could not copy: the address bar has the link", true);
+    }
   });
   ui.integrator.addEventListener("change", () => {
     app.set_integrator(ui.integrator.value, undefined);
@@ -202,10 +360,12 @@ async function main() {
     app.speed = 10 ** Number(ui.speed.value);
     ui.speedValue.textContent = `${app.speed.toPrecision(2)} t/s`;
   });
+  ui.speed.addEventListener("change", () => writeUrl(app));
   ui.steps.addEventListener("input", () => {
     app.steps_per_frame = Number(ui.steps.value);
     ui.stepsValue.textContent = ui.steps.value;
   });
+  ui.steps.addEventListener("change", () => writeUrl(app));
   const applyGpuParams = () => {
     const dt = Number(ui.gpuDt.value);
     const eps = Number(ui.softening.value);
@@ -227,6 +387,10 @@ async function main() {
     app.bloom = Number(ui.bloom.value);
     refreshLook();
   });
+  ui.dark.addEventListener("input", () => {
+    app.dark_matter = Number(ui.dark.value);
+    refreshLook();
+  });
   ui.tonemap.addEventListener("change", () => {
     app.tonemap = ui.tonemap.value;
   });
@@ -238,6 +402,7 @@ async function main() {
   const reset = () => {
     app.reset();
     plot.reset();
+    maxWatchE = 0;
   };
   const collapse = $<HTMLButtonElement>("collapse");
   collapse.addEventListener("click", () => {
@@ -257,6 +422,8 @@ async function main() {
       togglePause();
     } else if (e.key === "r" || e.key === "R") {
       reset();
+    } else if (e.key === "c" || e.key === "C") {
+      recenter();
     }
   });
 
@@ -267,6 +434,7 @@ async function main() {
   ui.perf.adapter.textContent = [vendor, architecture].filter(Boolean).join(" ") || description || app.adapter;
   refreshPanel();
   refreshLook();
+  if (urlError) notify(urlError, true);
 
   // ---- view input: left-drag orbits, right/middle or shift-drag pans ----
   new ResizeObserver(() => {
@@ -275,15 +443,30 @@ async function main() {
   }).observe(canvas);
 
   let drag: "orbit" | "pan" | null = null;
+  let dragDistance = 0;
   canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("pointerdown", (e) => {
     drag = e.button === 0 && !e.shiftKey ? "orbit" : "pan";
+    dragDistance = 0;
     canvas.setPointerCapture(e.pointerId);
   });
-  canvas.addEventListener("pointerup", () => (drag = null));
+  canvas.addEventListener("pointerup", (e) => {
+    // A left click that barely moved picks something to follow.
+    if (drag === "orbit" && dragDistance < CLICK_SLOP) {
+      const rect = canvas.getBoundingClientRect();
+      const sx = canvas.width / rect.width;
+      const k = app.pick((e.clientX - rect.left) * sx, (e.clientY - rect.top) * sx, PICK_RADIUS * sx);
+      if (k !== undefined) {
+        app.follow = k;
+        ui.follow.value = String(k);
+      }
+    }
+    drag = null;
+  });
   canvas.addEventListener("pointercancel", () => (drag = null));
   canvas.addEventListener("pointermove", (e) => {
     const dpr = window.devicePixelRatio || 1;
+    if (drag) dragDistance += Math.hypot(e.movementX, e.movementY);
     if (drag === "orbit") app.orbit(e.movementX, e.movementY);
     else if (drag === "pan") app.pan(e.movementX * dpr, e.movementY * dpr);
   });
@@ -323,6 +506,8 @@ async function main() {
       plot.push(et, error);
       lastEnergyTime = et;
     }
+    const watchE = app.watch_e;
+    if (watchE !== undefined) maxWatchE = Math.max(maxWatchE, watchE);
     if (now - plotTime >= 100) {
       plot.draw();
       plotTime = now;
@@ -340,6 +525,12 @@ async function main() {
         ui.stat.steps.classList.toggle("warn", app.capped);
         ui.stat.dt.textContent = fmtExp(app.last_dt);
         ui.stat.angmom.textContent = fmtExp(app.angular_momentum_error);
+        const inc = app.watch_inclination;
+        if (watchE !== undefined && inc !== undefined) {
+          ui.stat.watchE.textContent = watchE.toFixed(3);
+          ui.stat.watchEmax.textContent = maxWatchE.toFixed(3);
+          ui.stat.watchInc.textContent = `${inc.toFixed(1)}°`;
+        }
       } else {
         ui.stat.steps.textContent = (stepSum / frames).toFixed(1);
         ui.stat.steps.classList.remove("warn");

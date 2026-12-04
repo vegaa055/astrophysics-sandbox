@@ -179,3 +179,74 @@ fn changing_softening_remeasures_the_baseline() {
         b1.time
     );
 }
+
+/// A Toomre-style restricted encounter: only the two nuclei are sources,
+/// and the GPU trajectory follows the f64 CPU leapfrog.
+#[test]
+fn restricted_encounter_matches_the_cpu_and_tracks_nuclei() {
+    use sim_core::ic::galaxy::{Orbit, Restricted, Spin, restricted_encounter};
+    use sim_core::{IntegratorKind, Simulation};
+    let (device, queue) = gpu_or_skip!();
+    let eps = 0.02;
+    let setup = Restricted {
+        mass_ratio: 0.5,
+        orbit: Orbit {
+            pericenter: 1.5,
+            eccentricity: 1.0,
+            separation: 4.0,
+        },
+        spins: [Spin::default(), Spin::default()],
+        inner_radius: 0.2,
+        outer_radius: 0.7,
+        softening: eps,
+    };
+    let gal = restricted_encounter(&setup, 3000, 4, 1.0);
+    let dt = 0.002;
+    let mut nb = GpuNBody::new(
+        &device,
+        &gal.particles,
+        None,
+        NBodyParams {
+            dt: dt as f32,
+            softening: eps as f32,
+            g: 1.0,
+        },
+    );
+    assert_eq!(nb.sources(), 2);
+    nb.set_tracked(&device, &gal.nuclei);
+    run(&mut nb, &device, &queue, 0); // forces + baseline
+    for _ in 0..10 {
+        run(&mut nb, &device, &queue, 100);
+    }
+    run(&mut nb, &device, &queue, 0); // land the last tracked readback
+    let gpu = nb.read_state_blocking(&device, &queue);
+
+    let mut cpu = Simulation::new(
+        System::new(gal.particles.clone()).with_softening(eps),
+        IntegratorKind::Leapfrog,
+        dt,
+    );
+    cpu.advance(1000.0 * dt, 1000);
+    // Relative position error, measured against each particle's distance
+    // from its host: f32 round-off over 1000 steps.
+    let mut worst = 0.0f64;
+    for i in 0..gal.len() {
+        let x = cpu.system.particles.pos[i];
+        let g = DVec3::new(
+            gpu.pos[i][0] as f64,
+            gpu.pos[i][1] as f64,
+            gpu.pos[i][2] as f64,
+        );
+        worst = worst.max((g - x).length());
+    }
+    println!("worst position difference after 1000 steps: {worst:.2e}");
+    assert!(worst < 2e-3, "{worst}");
+
+    let tracked = nb.tracked_positions();
+    assert_eq!(tracked.len(), 2);
+    for (k, t) in tracked.iter().enumerate() {
+        let x = cpu.system.particles.pos[k];
+        let d = DVec3::new(t[0] as f64, t[1] as f64, t[2] as f64) - x;
+        assert!(d.length() < 1e-4, "nucleus {k} tracked at {t:?}, CPU {x}");
+    }
+}

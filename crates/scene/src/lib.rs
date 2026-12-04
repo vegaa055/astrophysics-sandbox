@@ -3,15 +3,22 @@
 //! builds, which call [`Scene::frame`] once per displayed frame.
 
 mod gpu;
+mod scenario;
 mod trails;
 
+use glam::Vec3;
 use render::{Gpu, OrbitCamera, PointVertex, Renderer};
 use sim_core::Simulation;
 use sim_core::integrators::IntegratorKind;
+use sim_core::kepler;
 use sim_core::presets::{self, Preset};
 
-pub use gpu::{GPU_PRESETS, GpuPreset, GpuRun};
+pub use gpu::{GPU_PRESETS, GpuPreset, GpuRun, ParamSpec};
+pub use scenario::Scenario;
 use trails::Trails;
+
+/// Seed used when a scenario does not give one.
+pub const DEFAULT_SEED: u64 = 1;
 /// Trail samples kept per body.
 const TRAIL_SAMPLES: usize = 900;
 /// Trail samples per wall-clock second at the preset's default speed, so a
@@ -99,9 +106,21 @@ pub enum Content {
     Gpu(Box<GpuRun>),
 }
 
+/// Orbital elements of a watched hierarchical triple (e.g. Kozai–Lidov).
+#[derive(Clone, Copy, Debug)]
+pub struct Watch {
+    pub inner_e: f64,
+    pub inner_a: f64,
+    /// Mutual inclination of the inner and outer orbits, degrees.
+    pub inclination_deg: f64,
+}
+
 pub struct Scene {
     pub content: Content,
     pub paused: bool,
+    /// What the camera follows: a body index (few-body) or a tracked
+    /// particle index (GPU scenes, see [`GpuRun::tracked_labels`]).
+    pub follow: Option<usize>,
     /// Few-body scenes: simulation time per second of wall-clock time.
     /// (GPU scenes advance a fixed number of steps per frame instead.)
     pub speed: f64,
@@ -116,7 +135,7 @@ impl Scene {
     /// apply to GPU scenes.
     pub fn load(id: &str, count: usize, seed: u64) -> Option<Self> {
         if let Some(preset) = gpu::find(id) {
-            let run = GpuRun::new(preset, count, seed);
+            let run = GpuRun::new(preset, count, seed, None);
             return Some(Self::with_content(Content::Gpu(Box::new(run)), 0.0));
         }
         let preset = presets::find(id)?;
@@ -138,6 +157,7 @@ impl Scene {
         Self {
             content,
             paused: false,
+            follow: None,
             speed,
             last_frame: FrameStats::default(),
             dirty: true,
@@ -196,9 +216,12 @@ impl Scene {
     }
 
     /// |ΔE/E₀| since the start of the run (GPU: as of the latest readback).
+    /// `None` for restricted encounters, whose point masses are on a
+    /// parabolic orbit with E₀ ≈ 0, so a relative error means nothing.
     pub fn energy_error(&self) -> Option<f64> {
         match &self.content {
             Content::FewBody(f) => Some(f.sim.drift().energy),
+            Content::Gpu(g) if g.is_restricted() => None,
             Content::Gpu(g) => g.energies().map(|(base, e)| e.energy_error(&base)),
         }
     }
@@ -214,6 +237,69 @@ impl Scene {
         self.few_body().map(|f| &f.sim)
     }
 
+    /// The watched triple's elements, for presets that declare one.
+    pub fn watch(&self) -> Option<Watch> {
+        let f = self.few_body()?;
+        let (pair, k) = f.preset.watch?;
+        let (inner, _, inc) =
+            kepler::triple_elements(&f.sim.system.particles, pair, k, f.sim.system.g);
+        Some(Watch {
+            inner_e: inner.e,
+            inner_a: inner.a,
+            inclination_deg: inc.to_degrees(),
+        })
+    }
+
+    /// Labels of what the camera can follow, indexed as [`Scene::follow`].
+    pub fn follow_options(&self) -> Vec<String> {
+        match &self.content {
+            Content::FewBody(f) => (0..f.sim.system.len())
+                .map(|i| format!("body {} (m = {:.3})", i + 1, f.sim.system.particles.mass[i]))
+                .collect(),
+            Content::Gpu(g) => g.tracked_labels().iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn follow_count(&self) -> usize {
+        match &self.content {
+            Content::FewBody(f) => f.sim.system.len(),
+            Content::Gpu(g) => g.tracked_labels().len(),
+        }
+    }
+
+    /// Where followed object `k` is now.
+    fn follow_position(&self, k: usize) -> Option<Vec3> {
+        match &self.content {
+            Content::FewBody(f) => f.sim.system.particles.pos.get(k).map(|x| x.as_vec3()),
+            Content::Gpu(g) => g.tracked_position(k),
+        }
+    }
+
+    /// The followable object (a few-body body, or a galaxy center) nearest
+    /// screen point (`x`, `y`) (pixels from the top left of a `width` ×
+    /// `height` viewport), within `radius` pixels.
+    pub fn pick(
+        &self,
+        renderer: &Renderer,
+        (width, height): (f32, f32),
+        (x, y): (f32, f32),
+        radius: f32,
+    ) -> Option<usize> {
+        let m = renderer.camera.view_proj(width / height);
+        (0..self.follow_count())
+            .filter_map(|i| {
+                let c = m * self.follow_position(i)?.extend(1.0);
+                (c.w > 0.0).then(|| {
+                    let sx = (c.x / c.w * 0.5 + 0.5) * width;
+                    let sy = (0.5 - c.y / c.w * 0.5) * height;
+                    (i, (sx - x).hypot(sy - y))
+                })
+            })
+            .filter(|&(_, d)| d <= radius)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(i, _)| i)
+    }
+
     /// Restart the simulation from its initial conditions.
     pub fn reset(&mut self) {
         match &mut self.content {
@@ -224,6 +310,31 @@ impl Scene {
             Content::Gpu(g) => g.reset(),
         }
         self.dirty = true;
+    }
+
+    /// Rebuild a GPU scene with a new particle count and/or seed, keeping
+    /// its parameters and integration settings (few-body scenes: no-op).
+    pub fn rebuild_gpu(&mut self, count: Option<usize>, seed: Option<u64>) -> Result<(), String> {
+        if self.gpu_run().is_none() {
+            return Ok(());
+        }
+        let mut s = self.scenario();
+        s.n = count.or(s.n);
+        s.seed = seed.or(s.seed);
+        let (follow, paused) = (self.follow, self.paused);
+        *self = Self::from_scenario(&s)?;
+        (self.follow, self.paused) = (follow, paused);
+        Ok(())
+    }
+
+    /// Set GPU initial-condition parameter `key` and restart; false if the
+    /// scene has no such parameter.
+    pub fn set_gpu_value(&mut self, key: &str, value: f64) -> bool {
+        let changed = self.gpu_run_mut().is_some_and(|g| g.set_value(key, value));
+        if changed {
+            self.dirty = true;
+        }
+        changed
     }
 
     /// Switch integrator and restart. `param` is dt, or η when adaptive;
@@ -241,10 +352,23 @@ impl Scene {
     pub fn configure_view(&self, renderer: &mut Renderer) {
         match &self.content {
             Content::Gpu(g) => {
+                let encounter = g.tracked_labels().len() >= 2;
+                let disk = !g.tracked_labels().is_empty();
                 renderer.camera = OrbitCamera {
                     distance: g.preset.view_distance as f32,
                     ..OrbitCamera::default()
                 };
+                if encounter {
+                    // Encounters orbit in the xy plane: look at it from slightly above.
+                    renderer.camera.yaw = 0.0;
+                    renderer.camera.pitch = 0.35;
+                    renderer.camera.auto_rotate = 0.0;
+                } else if disk {
+                    // An inclined view of a disk in the xy plane.
+                    renderer.camera.yaw = 0.0;
+                    renderer.camera.pitch = 0.75;
+                    renderer.camera.auto_rotate = 0.03;
+                }
                 renderer.point_size_px = 3.0;
                 renderer.brightness = render::auto_brightness(g.count());
                 renderer.color_mode = g.preset.color_mode;
@@ -271,6 +395,12 @@ impl Scene {
     pub fn frame(&mut self, renderer: &mut Renderer, gpu: &mut Gpu, dt: f64) -> FrameStats {
         let mut stats = self.update(dt);
         self.sync(renderer, gpu);
+        if let Some(target) = self.follow.and_then(|k| self.follow_position(k)) {
+            // Ease towards the target so jumps (readback cadence, picking)
+            // don't jerk the view.
+            let t = 1.0 - (-8.0 * dt as f32).exp();
+            renderer.camera.target = renderer.camera.target.lerp(target, t);
+        }
 
         let paused = self.paused;
         match &mut self.content {

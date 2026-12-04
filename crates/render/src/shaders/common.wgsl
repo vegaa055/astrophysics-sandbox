@@ -12,6 +12,12 @@ struct Camera {
     speed_scale: f32,
     // Particles: 0 = colour by tag (vel.w), 1 = colour by speed.
     color_mode: u32,
+    // Particles with a negative tag are dark matter, drawn this much dimmer
+    // in a neutral violet (0 hides them).
+    dark_brightness: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
 }
 
 @group(0) @binding(0) var<uniform> camera: Camera;

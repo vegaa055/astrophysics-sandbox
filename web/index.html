@@ -11,7 +11,7 @@
 
     <aside id="panel" hidden>
       <div class="title">
-        <span>Astrophysics Sandbox <span class="phase">phase 2</span></span>
+        <span>Astrophysics Sandbox <span class="phase">phase 3</span></span>
         <button id="collapse" type="button" aria-expanded="true" aria-controls="panel-body" title="Hide panel">–</button>
       </div>
       <div id="panel-body">
@@ -42,6 +42,15 @@
             <span>particles</span>
             <select id="count"></select>
           </label>
+          <div class="row">
+            <label for="seed">seed</label>
+            <input id="seed" type="number" min="0" step="1" inputmode="numeric" />
+            <button id="reseed" type="button" title="New random seed">new</button>
+          </div>
+          <fieldset id="ic-params" hidden>
+            <legend>initial conditions</legend>
+            <div id="ic-param-rows"></div>
+          </fieldset>
           <label class="row">
             <span>steps/frame</span>
             <input id="steps" type="range" min="1" max="16" step="1" />
@@ -57,21 +66,39 @@
           </label>
         </section>
 
+        <div class="row">
+          <label for="follow">follow</label>
+          <select id="follow"></select>
+          <button id="recenter" type="button" title="Stop following and look at the origin (C)">center</button>
+        </div>
+
         <div class="buttons">
           <button id="pause" type="button">Pause</button>
           <button id="reset" type="button">Reset</button>
         </div>
 
+        <div class="buttons scenario">
+          <button id="save" type="button" title="Download this run's settings as a scenario file">Save</button>
+          <button id="load" type="button" title="Open a saved scenario file">Load…</button>
+          <button id="copy-link" type="button" title="Copy a link that reproduces this run">Copy link</button>
+          <input id="load-file" type="file" accept=".json,application/json" hidden />
+        </div>
+        <div id="notice" role="status" hidden></div>
+
         <dl class="stats">
           <dt>time</dt><dd id="stat-time">–</dd>
           <dt>steps / frame</dt><dd id="stat-steps">–</dd>
           <dt data-few>last step</dt><dd data-few id="stat-dt">–</dd>
-          <dt>|ΔE/E₀|</dt><dd id="stat-energy">–</dd>
+          <dt data-restricted>gravitating</dt><dd data-restricted id="stat-sources">–</dd>
+          <dt data-selfgrav>|ΔE/E₀|</dt><dd data-selfgrav id="stat-energy">–</dd>
           <dt data-few>|ΔL|/L</dt><dd data-few id="stat-angmom">–</dd>
-          <dt data-gpu>2K/|W|</dt><dd data-gpu id="stat-virial">–</dd>
+          <dt data-gpu data-selfgrav>2K/|W|</dt><dd data-gpu data-selfgrav id="stat-virial">–</dd>
+          <dt data-watch>inner e</dt><dd data-watch id="stat-watch-e">–</dd>
+          <dt data-watch>max inner e</dt><dd data-watch id="stat-watch-emax">–</dd>
+          <dt data-watch>mutual incl.</dt><dd data-watch id="stat-watch-inc">–</dd>
         </dl>
 
-        <figure class="plot">
+        <figure class="plot" data-selfgrav>
           <figcaption>Energy error |ΔE/E₀| (log scale)</figcaption>
           <div class="plot-area">
             <canvas id="energy-plot" aria-label="Energy error against time"></canvas>
@@ -90,6 +117,11 @@
             <input id="bloom" type="range" min="0" max="1.5" step="0.01" />
             <output id="bloom-value"></output>
           </label>
+          <label class="row" data-gpu>
+            <span>dark matter</span>
+            <input id="dark" type="range" min="0" max="0.6" step="0.01" />
+            <output id="dark-value"></output>
+          </label>
           <label class="row">
             <span>tone map</span>
             <select id="tonemap">
@@ -107,7 +139,7 @@
           <dt data-gpu>simulation (gpu)</dt><dd data-gpu id="perf-sim">–</dd>
           <dt>render (gpu)</dt><dd id="perf-gpu">–</dd>
         </dl>
-        <div class="hint">drag to orbit · right- or shift-drag to pan · scroll to zoom · space pause · R reset</div>
+        <div class="hint">click a body to follow it · drag to orbit · right- or shift-drag to pan · scroll to zoom · space pause · R reset · C recenter</div>
       </div>
     </aside>
 

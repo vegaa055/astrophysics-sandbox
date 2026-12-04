@@ -44,6 +44,13 @@ impl Rng {
         lo + (hi - lo) * self.uniform()
     }
 
+    /// Standard normal deviate (Box–Muller; one of each pair is used).
+    pub fn normal(&mut self) -> f64 {
+        let u = self.uniform().max(f64::MIN_POSITIVE);
+        let v = self.uniform();
+        (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+    }
+
     /// Uniformly distributed unit vector.
     pub fn unit_vector(&mut self) -> glam::DVec3 {
         let z = self.range(-1.0, 1.0);

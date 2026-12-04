@@ -53,6 +53,27 @@ impl Elements {
     }
 }
 
+/// A hierarchical triple's inner orbit (bodies `i`, `j`), outer orbit (body
+/// `k` about the inner pair's center of mass) and the mutual inclination
+/// between them in radians, ignoring any other bodies.
+pub fn triple_elements(
+    p: &Particles,
+    (i, j): (usize, usize),
+    k: usize,
+    g: f64,
+) -> (Elements, Elements, f64) {
+    let inner = Elements::of_pair(p, i, j, g);
+    let m_in = p.mass[i] + p.mass[j];
+    let x_in = (p.mass[i] * p.pos[i] + p.mass[j] * p.pos[j]) / m_in;
+    let v_in = (p.mass[i] * p.vel[i] + p.mass[j] * p.vel[j]) / m_in;
+    let (r_out, v_out) = (p.pos[k] - x_in, p.vel[k] - v_in);
+    let outer = Elements::from_state(r_out, v_out, g * (m_in + p.mass[k]));
+    let l_in = (p.pos[j] - p.pos[i]).cross(p.vel[j] - p.vel[i]);
+    let l_out = r_out.cross(v_out);
+    let cos = l_in.normalize().dot(l_out.normalize()).clamp(-1.0, 1.0);
+    (inner, outer, cos.acos())
+}
+
 /// Period of a bound orbit with semi-major axis `a` and μ = G M.
 pub fn period(a: f64, mu: f64) -> f64 {
     std::f64::consts::TAU * (a * a * a / mu).sqrt()

@@ -282,3 +282,71 @@ fn hermite_accuracy_table() {
         }
     }
 }
+
+/// Kozai–Lidov: at 65° the quadrupole test-particle limit predicts
+/// e_max = √(1 − (5/3)cos²i) ≈ 0.84, with the inner semi-major axis fixed
+/// and inclination traded for eccentricity (√(1−e²) cos i conserved).
+#[test]
+fn kozai_lidov_pumps_the_inner_eccentricity() {
+    let preset = presets::find("kozai").unwrap();
+    let ((i, j), k) = preset.watch.unwrap();
+    let mut sim = preset.simulation();
+    let (mut e_max, mut t_max, mut a_dev, mut kozai_dev) = (0.0f64, 0.0, 0.0f64, 0.0f64);
+    let (inner0, _, inc0) = kepler::triple_elements(&sim.system.particles, (i, j), k, 1.0);
+    let kozai0 = (1.0 - inner0.e * inner0.e).sqrt() * inc0.cos();
+    while sim.system.time < 700.0 {
+        let r = sim.advance(1.0, 1_000_000);
+        assert!(!r.capped);
+        let (inner, _, inc) = kepler::triple_elements(&sim.system.particles, (i, j), k, 1.0);
+        if inner.e > e_max {
+            e_max = inner.e;
+            t_max = sim.system.time;
+        }
+        a_dev = a_dev.max((inner.a - inner0.a).abs() / inner0.a);
+        let kozai = (1.0 - inner.e * inner.e).sqrt() * inc.cos();
+        kozai_dev = kozai_dev.max((kozai - kozai0).abs());
+    }
+    println!(
+        "e_max {e_max:.3} at t = {t_max:.0}, max |Δa/a| {a_dev:.3}, max Δ(√(1−e²)cos i) {kozai_dev:.3}"
+    );
+    assert!((0.75..0.9).contains(&e_max), "e_max = {e_max}");
+    // Osculating elements carry short-period terms of order
+    // (m₃/M)(a_in/a_out)³ ≈ 1% per outer orbit, and the planet's pericenter
+    // approaches are where they peak, so allow several percent.
+    assert!(a_dev < 0.1, "semi-major axis drifted by {a_dev}");
+    assert!(kozai_dev < 0.12, "Kozai constant drifted by {kozai_dev}");
+}
+
+/// Holman & Wiegert (1999): around this binary orbits inside ≈ 3 a_bin are
+/// unstable. The planet at 2 should be scattered; the one at 4.5 should keep
+/// its orbit.
+#[test]
+fn circumbinary_stability_limit() {
+    let preset = presets::find("circumbinary").unwrap();
+    let mut sim = preset.simulation();
+    let orbit = |p: &sim_core::Particles, k: usize| {
+        let m = p.mass[0] + p.mass[1];
+        let x = (p.mass[0] * p.pos[0] + p.mass[1] * p.pos[1]) / m;
+        let v = (p.mass[0] * p.vel[0] + p.mass[1] * p.vel[1]) / m;
+        kepler::Elements::from_state(p.pos[k] - x, p.vel[k] - v, m + p.mass[k])
+    };
+    let mut inner_disrupted_at = None;
+    let mut outer_dev = 0.0f64;
+    while sim.system.time < 2000.0 {
+        sim.advance(2.0, 2_000_000);
+        let p = &sim.system.particles;
+        let inner = orbit(p, 2);
+        if inner_disrupted_at.is_none()
+            && (!inner.is_bound() || (inner.a / 2.0 - 1.0).abs() > 0.3 || inner.e > 0.5)
+        {
+            inner_disrupted_at = Some(sim.system.time);
+        }
+        outer_dev = outer_dev.max((orbit(p, 3).a / 4.5 - 1.0).abs());
+    }
+    println!("inner planet disrupted at {inner_disrupted_at:?}; outer max |Δa/a| {outer_dev:.3}");
+    assert!(inner_disrupted_at.is_some(), "inner planet survived");
+    assert!(
+        outer_dev < 0.1,
+        "outer planet's orbit changed by {outer_dev}"
+    );
+}

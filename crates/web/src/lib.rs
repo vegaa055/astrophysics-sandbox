@@ -5,7 +5,7 @@
 #[cfg(target_arch = "wasm32")]
 mod app {
     use render::{Gpu, Renderer, ToneMap, wgpu};
-    use scene::Scene;
+    use scene::{Scenario, Scene};
     use sim_core::IntegratorKind;
     use wasm_bindgen::prelude::*;
     use web_sys::HtmlCanvasElement;
@@ -24,6 +24,10 @@ mod app {
     fn load(id: &str, count: u32, seed: u64) -> Result<Scene, JsError> {
         Scene::load(id, count as usize, seed)
             .ok_or_else(|| JsError::new(&format!("unknown scene {id:?}")))
+    }
+
+    fn js(e: String) -> JsError {
+        JsError::new(&e)
     }
 
     #[wasm_bindgen]
@@ -177,6 +181,17 @@ mod app {
             self.renderer.post.bloom = v.max(0.0);
         }
 
+        /// Brightness of dark matter relative to stars; 0 hides it.
+        #[wasm_bindgen(getter)]
+        pub fn dark_matter(&self) -> f32 {
+            self.renderer.dark_brightness
+        }
+
+        #[wasm_bindgen(setter)]
+        pub fn set_dark_matter(&mut self, v: f32) {
+            self.renderer.dark_brightness = v.max(0.0);
+        }
+
         /// Tone mapping: "agx", "aces" or "none".
         #[wasm_bindgen(getter)]
         pub fn tonemap(&self) -> String {
@@ -193,9 +208,44 @@ mod app {
         // ---- scene control ----
 
         pub fn load_scene(&mut self, id: &str, count: u32, seed: u64) -> Result<(), JsError> {
-            self.scene = load(id, count, seed)?;
-            self.scene.configure_view(&mut self.renderer);
+            self.replace_scene(load(id, count, seed)?);
             Ok(())
+        }
+
+        fn replace_scene(&mut self, scene: Scene) {
+            self.scene = scene;
+            self.scene.configure_view(&mut self.renderer);
+        }
+
+        // ---- scenarios ----
+
+        /// Load a scenario from a URL query string (`?scene=…&p.key=…`).
+        /// Returns false, changing nothing, if the query names no scene.
+        pub fn load_scenario_query(&mut self, query: &str) -> Result<bool, JsError> {
+            let Some(s) = Scenario::from_query(query).map_err(js)? else {
+                return Ok(false);
+            };
+            self.replace_scene(Scene::from_scenario(&s).map_err(js)?);
+            Ok(true)
+        }
+
+        /// Load a scenario from JSON text (a saved scenario file).
+        pub fn load_scenario_json(&mut self, text: &str) -> Result<(), JsError> {
+            let s = Scenario::from_json(text).map_err(js)?;
+            self.replace_scene(Scene::from_scenario(&s).map_err(js)?);
+            Ok(())
+        }
+
+        /// The current run as a scenario, as pretty-printed JSON.
+        #[wasm_bindgen(getter)]
+        pub fn scenario_json(&self) -> String {
+            self.scene.scenario().to_json()
+        }
+
+        /// The current run as a URL query string (without `?`).
+        #[wasm_bindgen(getter)]
+        pub fn scenario_query(&self) -> String {
+            self.scene.scenario().to_query()
         }
 
         #[wasm_bindgen(getter)]
@@ -221,6 +271,56 @@ mod app {
         }
 
         // ---- GPU scene parameters ----
+
+        /// GPU scenes: random seed of the initial conditions.
+        #[wasm_bindgen(getter)]
+        pub fn seed(&self) -> Option<u64> {
+            self.scene.gpu_run().map(|g| g.seed)
+        }
+
+        /// GPU scenes: the particle count asked for (the menu value).
+        #[wasm_bindgen(getter)]
+        pub fn requested_count(&self) -> u32 {
+            self.scene
+                .gpu_run()
+                .map_or(0, |g| g.requested_count() as u32)
+        }
+
+        /// Rebuild a GPU scene with a new particle count and/or seed,
+        /// keeping its parameters.
+        pub fn rebuild(&mut self, count: Option<u32>, seed: Option<u64>) -> Result<(), JsError> {
+            self.scene
+                .rebuild_gpu(count.map(|n| n as usize), seed)
+                .map_err(js)
+        }
+
+        /// Initial-condition parameters of a GPU scene, as a JSON array of
+        /// `{key, label, min, max, step, default, value}`.
+        #[wasm_bindgen(getter)]
+        pub fn param_specs(&self) -> String {
+            let Some(g) = self.scene.gpu_run() else {
+                return "[]".into();
+            };
+            let specs: Vec<_> = g
+                .preset
+                .params
+                .iter()
+                .zip(g.values())
+                .map(|(s, v)| {
+                    serde_json::json!({
+                        "key": s.key, "label": s.label, "min": s.min, "max": s.max,
+                        "step": s.step, "default": s.default, "value": v,
+                    })
+                })
+                .collect();
+            serde_json::Value::Array(specs).to_string()
+        }
+
+        /// Set an initial-condition parameter (clamped) and restart; false
+        /// if the scene has no such parameter.
+        pub fn set_param_value(&mut self, key: &str, value: f64) -> bool {
+            self.scene.set_gpu_value(key, value)
+        }
 
         #[wasm_bindgen(getter)]
         pub fn steps_per_frame(&self) -> u32 {
@@ -250,10 +350,43 @@ mod app {
 
         /// Change a GPU scene's step and softening without restarting.
         pub fn set_gpu_params(&mut self, dt: f64, softening: f64) {
-            let queue = &self.gpu.queue;
             if let Some(g) = self.scene.gpu_run_mut() {
-                g.set_params(queue, dt, softening);
+                g.set_params(dt, softening);
             }
+        }
+
+        // ---- following ----
+
+        /// What the camera can follow (bodies, or galaxy centers).
+        pub fn follow_options(&self) -> Vec<String> {
+            self.scene.follow_options()
+        }
+
+        #[wasm_bindgen(getter)]
+        pub fn follow(&self) -> Option<u32> {
+            self.scene.follow.map(|k| k as u32)
+        }
+
+        #[wasm_bindgen(setter)]
+        pub fn set_follow(&mut self, k: Option<u32>) {
+            self.scene.follow = k
+                .map(|k| k as usize)
+                .filter(|&k| k < self.scene.follow_options().len());
+        }
+
+        /// The followable object within `radius` canvas pixels of canvas
+        /// pixel (`x`, `y`), if any.
+        pub fn pick(&self, x: f32, y: f32, radius: f32) -> Option<u32> {
+            let size = (self.gpu.config.width as f32, self.gpu.config.height as f32);
+            self.scene
+                .pick(&self.renderer, size, (x, y), radius)
+                .map(|k| k as u32)
+        }
+
+        /// Point the camera back at the origin and stop following.
+        pub fn recenter(&mut self) {
+            self.scene.follow = None;
+            self.renderer.camera.target = Default::default();
         }
 
         pub fn reset(&mut self) {
@@ -306,6 +439,18 @@ mod app {
         }
 
         // ---- diagnostics ----
+
+        /// Hierarchical triples (Kozai–Lidov): inner eccentricity.
+        #[wasm_bindgen(getter)]
+        pub fn watch_e(&self) -> Option<f64> {
+            self.scene.watch().map(|w| w.inner_e)
+        }
+
+        /// Hierarchical triples: mutual inclination in degrees.
+        #[wasm_bindgen(getter)]
+        pub fn watch_inclination(&self) -> Option<f64> {
+            self.scene.watch().map(|w| w.inclination_deg)
+        }
 
         #[wasm_bindgen(getter)]
         pub fn time(&self) -> f64 {
@@ -364,6 +509,15 @@ mod app {
         #[wasm_bindgen(getter)]
         pub fn last_dt(&self) -> f64 {
             self.scene.simulation().map_or(0.0, |s| s.last_dt())
+        }
+
+        /// Bodies that attract (all of them, except in restricted encounters).
+        #[wasm_bindgen(getter)]
+        pub fn sources(&self) -> u32 {
+            match self.scene.gpu_run() {
+                Some(g) => g.sources() as u32,
+                None => self.scene.body_count() as u32,
+            }
         }
 
         #[wasm_bindgen(getter)]

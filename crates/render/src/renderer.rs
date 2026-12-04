@@ -65,6 +65,8 @@ struct CameraUniform {
     trail_brightness: f32,
     speed_scale: f32,
     color_mode: u32,
+    dark_brightness: f32,
+    _pad: [f32; 3],
 }
 
 /// A storage buffer of `PointVertex` and the bind group that exposes it.
@@ -149,6 +151,9 @@ pub struct Renderer {
     /// GPU particles: speed mapped to the hottest colour in `ColorMode::Speed`.
     pub speed_scale: f32,
     pub color_mode: ColorMode,
+    /// GPU particles with a negative tag (dark matter): relative
+    /// brightness, 0 to hide them.
+    pub dark_brightness: f32,
     /// Exposure, bloom and tone mapping.
     pub post: PostSettings,
     background: wgpu::RenderPipeline,
@@ -288,6 +293,7 @@ impl Renderer {
             trail_brightness: 0.6,
             speed_scale: 1.0,
             color_mode: ColorMode::default(),
+            dark_brightness: 0.15,
             post: PostSettings::default(),
             background,
             points_pipeline,
@@ -431,6 +437,8 @@ impl Renderer {
             trail_brightness: self.trail_brightness,
             speed_scale: self.speed_scale.max(1e-6),
             color_mode: self.color_mode as u32,
+            dark_brightness: self.dark_brightness,
+            _pad: [0.0; 3],
         };
         gpu.queue
             .write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniform));

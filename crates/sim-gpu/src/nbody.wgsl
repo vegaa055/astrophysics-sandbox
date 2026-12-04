@@ -7,12 +7,19 @@
 // One leapfrog (kick–drift–kick) step is three dispatches:
 //   kick_drift → forces → kick
 // Dispatches within a compute pass are ordered, so no explicit barriers are needed.
+//
+// Only the first `n_src` bodies attract: the rest are massless test particles
+// (restricted N-body), so forces cost O(n · n_src).
 
 struct Params {
     n: u32,
     dt: f32,
     eps2: f32,
     g: f32,
+    n_src: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -67,17 +74,22 @@ fn forces(
 
     var a = vec3<f32>(0.0);
     var phi = 0.0;
-    let tiles = (n + WG - 1u) / WG;
+    let n_src = params.n_src;
+    let tiles = (n_src + WG - 1u) / WG;
     for (var t = 0u; t < tiles; t++) {
         let j = t * WG + lid.x;
         // Padding bodies have zero mass and contribute nothing.
         var pj = vec4<f32>(0.0);
-        if (j < n) {
+        if (j < n_src) {
             pj = pos[j];
         }
         tile[lid.x] = pj;
         workgroupBarrier();
-        for (var k = 0u; k < WG; k++) {
+        // The last tile may be partly full: a restricted encounter has just
+        // two sources, so don't scan 254 empty slots. Uniform across the
+        // workgroup, so no divergence.
+        let len = min(WG, n_src - t * WG);
+        for (var k = 0u; k < len; k++) {
             let q = tile[k];
             let d = q.xyz - pi.xyz;
             let inv_r = inverseSqrt(dot(d, d) + params.eps2);
@@ -88,7 +100,8 @@ fn forces(
         workgroupBarrier();
     }
     if (in_range) {
-        // Remove the self-interaction −m_i/ε from the potential.
+        // Remove the self-interaction −m_i/ε from the potential (zero for
+        // massless bodies, which are never sources).
         phi += pi.w * inverseSqrt(params.eps2);
         acc[i] = vec4<f32>(params.g * a, params.g * phi);
     }

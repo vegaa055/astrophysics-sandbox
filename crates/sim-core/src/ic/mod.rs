@@ -1,4 +1,15 @@
 //! Initial-condition generators.
+//!
+//! * [`plummer_sphere`], [`uniform_sphere`]: star clusters.
+//! * [`spherical`]: any spherical profile sampled from its isotropic
+//!   distribution function (Eddington inversion), e.g. Hernquist bulges and halos.
+//! * [`disk`]: exponential disks with velocities from the Jeans equations.
+//! * [`galaxy`]: disk + bulge + halo galaxies, and two-galaxy encounters
+//!   (self-consistent or Toomre-style restricted).
+
+pub mod disk;
+pub mod galaxy;
+pub mod spherical;
 
 use crate::{Particles, rng::Rng};
 
@@ -65,12 +76,6 @@ pub fn uniform_sphere(n: usize, seed: u64, radius: f64, virial_ratio: f64) -> Pa
     let mut rng = Rng::new(seed);
     // 2K = q|W| with K = (3/2)σ² (unit mass) and |W| = 3/(5R).
     let sigma = (virial_ratio.max(0.0) / (5.0 * radius)).sqrt();
-    let mut gauss = || {
-        // Box–Muller; one of the pair is enough here.
-        let u = rng.uniform().max(f64::MIN_POSITIVE);
-        let v = rng.uniform();
-        (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
-    };
     let mut p = Particles {
         pos: Vec::with_capacity(n),
         vel: Vec::with_capacity(n),
@@ -81,7 +86,7 @@ pub fn uniform_sphere(n: usize, seed: u64, radius: f64, virial_ratio: f64) -> Pa
         let r = radius * rng_pos.uniform().cbrt();
         p.pos.push(r * rng_pos.unit_vector());
         p.vel
-            .push(sigma * crate::DVec3::new(gauss(), gauss(), gauss()));
+            .push(sigma * crate::DVec3::new(rng.normal(), rng.normal(), rng.normal()));
     }
     p.to_com_frame();
     p

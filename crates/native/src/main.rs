@@ -1,20 +1,23 @@
 //! Desktop build: the same renderer as the browser, on Vulkan/DX12/Metal.
 //! Useful for benchmarking and for GPU debuggers (RenderDoc, PIX, Nsight).
 //!
-//! Usage: cargo run -p native --release -- [--scene <id>] [--integrator <id>]
-//!            [--n <particles>] [--seed <seed>] [--bench <seconds>]
-//! Few-body scenes: binary, figure8, pythagorean, triple, cluster.
-//! GPU scenes (use --n, default 32768): plummer, collapse.
-//! Controls: drag to orbit, right/shift-drag to pan, scroll to zoom,
+//! Usage: cargo run -p native --release -- [--scenario <file.json>]
+//!            [--scene <id>] [--integrator <id>] [--n <particles>] [--seed <seed>]
+//!            [--set <key>=<value>]... [--bench <seconds>]
+//! Run with --help for the scenes and their parameters. Command-line options
+//! override the scenario file.
+//! Controls: drag to orbit, right/shift-drag to pan, scroll to zoom, click a
+//! body or galaxy center to follow it, F cycle what to follow, C recenter,
 //! Space pause, R reset, 1–5 switch integrator (few-body), ↑/↓ speed or
-//! steps per frame, B bloom on/off, T cycle tone mapping, Esc quit.
+//! steps per frame, B bloom on/off, T cycle tone mapping, D dark matter on/off,
+//! S print the scenario as JSON, Esc quit.
 //! --bench runs for the given time, prints frame and GPU timings, and exits.
 
 use std::sync::Arc;
 use std::time::Instant;
 
 use render::{Gpu, Renderer, ToneMap, wgpu};
-use scene::Scene;
+use scene::{GPU_PRESETS, Scenario, Scene};
 use sim_core::IntegratorKind;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -23,59 +26,78 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str = "usage: native [--scene <id>] [--integrator <id>] [--n <particles>] \
-                     [--seed <seed>] [--bench <seconds>]";
+const USAGE: &str = "usage: native [--scenario <file.json>] [--scene <id>] [--integrator <id>] \
+                     [--n <particles>] [--seed <seed>] [--set <key>=<value>]... [--bench <seconds>]";
 
 struct Options {
-    scene: String,
-    integrator: Option<IntegratorKind>,
-    count: usize,
-    seed: u64,
+    scenario: Scenario,
     bench: Option<f64>,
+}
+
+fn print_catalog() {
+    eprintln!("scenes:");
+    for s in scene::catalog() {
+        eprintln!("  {:<14} {}", s.id, s.label);
+        if let Some(p) = GPU_PRESETS.iter().find(|p| p.id == s.id) {
+            for spec in p.params {
+                eprintln!(
+                    "      --set {}=<{} … {}, default {:.3}>  {}",
+                    spec.key, spec.min, spec.max, spec.default, spec.label
+                );
+            }
+        }
+    }
+    let ids: Vec<_> = IntegratorKind::ALL.iter().map(|k| k.id()).collect();
+    eprintln!("integrators: {}", ids.join(", "));
 }
 
 impl Options {
     fn from_args() -> Self {
-        let mut opts = Self {
-            scene: "figure8".into(),
-            integrator: None,
-            count: 0,
-            seed: 1,
-            bench: None,
-        };
         let usage = |msg: &str| -> ! {
             eprintln!("{msg}\n{USAGE}");
-            let ids: Vec<_> = scene::catalog().iter().map(|s| s.id).collect();
-            eprintln!("scenes: {}", ids.join(", "));
-            let ids: Vec<_> = IntegratorKind::ALL.iter().map(|k| k.id()).collect();
-            eprintln!("integrators: {}", ids.join(", "));
+            print_catalog();
             std::process::exit(2);
         };
+        let mut overrides = Scenario::default();
+        let mut file: Option<Scenario> = None;
+        let mut bench = None;
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
+            if arg == "--help" || arg == "-h" {
+                println!("{USAGE}");
+                print_catalog();
+                std::process::exit(0);
+            }
             let Some(value) = args.next() else {
                 usage(&format!("missing value for {arg}"))
             };
+            let number = |what: &str| -> u64 {
+                value
+                    .parse()
+                    .unwrap_or_else(|_| usage(&format!("{what} takes a whole number")))
+            };
             match arg.as_str() {
-                "--scene" => opts.scene = value,
-                "--integrator" => {
-                    opts.integrator = Some(
-                        IntegratorKind::from_id(&value)
-                            .unwrap_or_else(|| usage(&format!("unknown integrator {value:?}"))),
-                    )
+                "--scenario" => {
+                    let text = std::fs::read_to_string(&value)
+                        .unwrap_or_else(|e| usage(&format!("cannot read {value}: {e}")));
+                    file = Some(
+                        Scenario::from_json(&text)
+                            .unwrap_or_else(|e| usage(&format!("{value}: {e}"))),
+                    );
                 }
-                "--n" => {
-                    opts.count = value
-                        .parse()
-                        .unwrap_or_else(|_| usage("--n takes a number"))
-                }
-                "--seed" => {
-                    opts.seed = value
-                        .parse()
-                        .unwrap_or_else(|_| usage("--seed takes a number"))
+                "--scene" => overrides.scene = value,
+                "--integrator" => overrides.integrator = Some(value),
+                "--n" => overrides.n = Some(number("--n") as usize),
+                "--seed" => overrides.seed = Some(number("--seed")),
+                "--set" => {
+                    let (key, v) = value
+                        .split_once('=')
+                        .and_then(|(k, v)| Some((k, v.parse::<f64>().ok()?)))
+                        .unwrap_or_else(|| usage("--set takes key=number"));
+                    overrides.params.insert(key.to_string(), v);
                 }
                 "--bench" => {
-                    opts.bench = Some(
+                    bench = Some(
                         value
                             .parse()
                             .unwrap_or_else(|_| usage("--bench takes seconds")),
@@ -84,10 +106,27 @@ impl Options {
                 _ => usage(&format!("unknown option {arg}")),
             }
         }
-        if Scene::load(&opts.scene, 0, 0).is_none() {
-            usage(&format!("unknown scene {:?}", opts.scene));
+
+        // The file first, then command-line overrides; switching scene
+        // drops the file's scene-specific settings.
+        let mut scenario = file.unwrap_or_else(|| Scenario {
+            scene: "figure8".into(),
+            ..Scenario::default()
+        });
+        if !overrides.scene.is_empty() && overrides.scene != scenario.scene {
+            scenario = Scenario {
+                scene: overrides.scene,
+                ..Scenario::default()
+            };
         }
-        opts
+        scenario.integrator = overrides.integrator.or(scenario.integrator);
+        scenario.n = overrides.n.or(scenario.n);
+        scenario.seed = overrides.seed.or(scenario.seed);
+        scenario.params.extend(overrides.params);
+        if let Err(e) = Scene::from_scenario(&scenario) {
+            usage(&e);
+        }
+        Self { scenario, bench }
     }
 }
 
@@ -126,6 +165,7 @@ impl Bench {
             s.scene.body_count()
         );
         println!("adapter    {}", s.gpu.adapter_label());
+        println!("scenario   {}", s.scene.scenario().to_query());
         println!(
             "frames     {} in {seconds:.1} s = {:.1} fps",
             self.frames,
@@ -141,8 +181,16 @@ impl Bench {
         if let Some(e) = s.scene.energy_error() {
             println!("|dE/E0|    {e:.3e}");
         }
-        if let Some((_, e)) = s.scene.gpu_run().and_then(|g| g.energies()) {
-            println!("2K/|W|     {:.4}", e.virial_ratio());
+        match s.scene.gpu_run() {
+            Some(g) if g.is_restricted() => {
+                println!("restricted {} gravitating bodies", g.sources())
+            }
+            Some(g) => {
+                if let Some((_, e)) = g.energies() {
+                    println!("2K/|W|     {:.4}", e.virial_ratio());
+                }
+            }
+            None => {}
         }
     }
 }
@@ -154,6 +202,9 @@ struct App {
     panning: bool,
     shift: bool,
     last_cursor: Option<(f64, f64)>,
+    /// Cursor travel since the left button went down, to tell a click
+    /// (pick) from a drag (orbit).
+    drag_distance: f64,
     last_frame: Instant,
     stats_start: Instant,
     stats_frames: u32,
@@ -171,6 +222,7 @@ impl App {
             panning: false,
             shift: false,
             last_cursor: None,
+            drag_distance: 0.0,
             last_frame: now,
             stats_start: now,
             stats_frames: 0,
@@ -197,10 +249,12 @@ impl App {
             None => ms(s.renderer.gpu_time_ms()),
         };
         let paused = if s.scene.paused { " · paused" } else { "" };
-        let error = s
-            .scene
-            .energy_error()
-            .map_or("…".to_string(), |e| format!("{e:.2e}"));
+        let restricted = s.scene.gpu_run().is_some_and(|g| g.is_restricted());
+        let error = match s.scene.energy_error() {
+            _ if restricted => "n/a (restricted)".to_string(),
+            Some(e) => format!("{e:.2e}"),
+            None => "…".to_string(),
+        };
         let what = match (s.scene.simulation(), s.scene.gpu_run()) {
             (Some(sim), _) => format!(
                 "{} · {} · t {:.2} · |ΔE/E₀| {error} · {:.2} t/s{paused}",
@@ -263,11 +317,8 @@ impl ApplicationHandler for App {
         let gpu = pollster::block_on(Gpu::new(&instance, surface, size.width, size.height))
             .unwrap_or_else(|e| panic!("{e}"));
 
-        let mut scene = Scene::load(&self.opts.scene, self.opts.count, self.opts.seed)
-            .expect("scene id validated in Options");
-        if let Some(kind) = self.opts.integrator {
-            scene.set_integrator(kind, None);
-        }
+        let scene =
+            Scene::from_scenario(&self.opts.scenario).expect("scenario validated in Options");
         let mut renderer = Renderer::new(&gpu, &[]);
         scene.configure_view(&mut renderer);
         log::info!(
@@ -306,6 +357,26 @@ impl ApplicationHandler for App {
                         None => s.scene.speed /= 1.5,
                     },
                     Key::Character(c) if c.eq_ignore_ascii_case("r") => s.scene.reset(),
+                    Key::Character(c) if c.eq_ignore_ascii_case("s") => {
+                        println!("{}", s.scene.scenario().to_json());
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("f") => {
+                        let n = s.scene.follow_options().len();
+                        s.scene.follow = match s.scene.follow {
+                            None if n > 0 => Some(0),
+                            Some(k) if k + 1 < n => Some(k + 1),
+                            _ => None,
+                        };
+                        log_follow(&s.scene);
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("c") => {
+                        s.scene.follow = None;
+                        s.renderer.camera.target = Default::default();
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("d") => {
+                        let r = &mut s.renderer;
+                        r.dark_brightness = if r.dark_brightness > 0.0 { 0.0 } else { 0.15 };
+                    }
                     Key::Character(c) if c.eq_ignore_ascii_case("b") => {
                         let post = &mut s.renderer.post;
                         post.bloom = if post.bloom > 0.0 { 0.0 } else { 0.6 };
@@ -332,7 +403,22 @@ impl ApplicationHandler for App {
             WindowEvent::MouseInput { state, button, .. } => {
                 let pressed = state == ElementState::Pressed;
                 match button {
-                    MouseButton::Left => self.dragging = pressed,
+                    MouseButton::Left => {
+                        if pressed {
+                            self.drag_distance = 0.0;
+                        } else if self.dragging && self.drag_distance < 4.0 {
+                            // A click, not a drag: follow what is under the cursor.
+                            if let Some(cursor) = self.last_cursor {
+                                let size = (s.gpu.config.width as f32, s.gpu.config.height as f32);
+                                let at = (cursor.0 as f32, cursor.1 as f32);
+                                if let Some(k) = s.scene.pick(&s.renderer, size, at, 16.0) {
+                                    s.scene.follow = Some(k);
+                                    log_follow(&s.scene);
+                                }
+                            }
+                        }
+                        self.dragging = pressed;
+                    }
                     MouseButton::Right | MouseButton::Middle => self.panning = pressed,
                     _ => {}
                 }
@@ -340,6 +426,9 @@ impl ApplicationHandler for App {
             WindowEvent::CursorMoved { position, .. } => {
                 if let Some((x, y)) = self.last_cursor {
                     let (dx, dy) = ((position.x - x) as f32, (position.y - y) as f32);
+                    if self.dragging {
+                        self.drag_distance += (dx as f64).hypot(dy as f64);
+                    }
                     if self.panning || (self.dragging && self.shift) {
                         let h = s.gpu.config.height as f32;
                         s.renderer.camera.pan(dx, dy, h);
@@ -377,6 +466,13 @@ impl ApplicationHandler for App {
             }
             _ => {}
         }
+    }
+}
+
+fn log_follow(scene: &Scene) {
+    match scene.follow {
+        Some(k) => log::info!("following {}", scene.follow_options()[k]),
+        None => log::info!("following nothing"),
     }
 }
 
