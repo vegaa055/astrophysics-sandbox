@@ -94,6 +94,8 @@ The physics core is written in **Rust → WebAssembly**, and the GPU work uses *
 
 **Done when:** a 32k-particle Plummer sphere runs at ≥60 fps on a mid-range discrete GPU and stays in virial equilibrium (2K/|W| ≈ 1).
 
+> **Status (2026-12-04): done.** On an RTX 2080 Ti (Vulkan, and Chrome/WebGPU) a 32k Plummer sphere runs at 60 fps (vsync) with one step per frame: 4.4 ms of GPU time per step (about 2.4×10¹¹ pair interactions/s), 0.1–0.4 ms for rendering, and 2K/|W| holding at 0.98–1.00 with |ΔE/E₀| ≈ 10⁻⁶. 64k also holds 60 fps (11 ms/step); 128k runs at 20 fps (46 ms/step). The GPU kernel matches the f64 CPU forces to a median relative error of 6×10⁻⁷. A cold-collapse scene was added. Deviations from the plan: kick, drift and force kernels update buffers in place (separate dispatches make ping-pong buffers unnecessary); energies are read back whenever the previous readback has finished rather than every N frames; colour is by speed or a per-particle tag (equal masses make colour-by-mass moot until Phase 3); "follow a selected body" is deferred to Phase 3 with picking. AgX uses the "punchy" look because the base look greyed out the star palette.
+
 ---
 
 ## Phase 3 — Scenarios & initial conditions

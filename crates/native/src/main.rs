@@ -2,15 +2,18 @@
 //! Useful for benchmarking and for GPU debuggers (RenderDoc, PIX, Nsight).
 //!
 //! Usage: cargo run -p native --release -- [--scene <id>] [--integrator <id>]
-//!            [--n <particles>] [--seed <seed>]
-//! Scenes: binary, figure8, pythagorean, triple, cluster, plummer (static; uses --n).
-//! Controls: drag to orbit, scroll to zoom, Space pause, R reset,
-//! 1–5 switch integrator, ↑/↓ change speed, Esc quit.
+//!            [--n <particles>] [--seed <seed>] [--bench <seconds>]
+//! Few-body scenes: binary, figure8, pythagorean, triple, cluster.
+//! GPU scenes (use --n, default 32768): plummer, collapse.
+//! Controls: drag to orbit, right/shift-drag to pan, scroll to zoom,
+//! Space pause, R reset, 1–5 switch integrator (few-body), ↑/↓ speed or
+//! steps per frame, B bloom on/off, T cycle tone mapping, Esc quit.
+//! --bench runs for the given time, prints frame and GPU timings, and exits.
 
 use std::sync::Arc;
 use std::time::Instant;
 
-use render::{Gpu, Renderer, wgpu};
+use render::{Gpu, Renderer, ToneMap, wgpu};
 use scene::Scene;
 use sim_core::IntegratorKind;
 use winit::application::ApplicationHandler;
@@ -20,14 +23,15 @@ use winit::event_loop::{ActiveEventLoop, EventLoop};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowId};
 
-const USAGE: &str =
-    "usage: native [--scene <id>] [--integrator <id>] [--n <particles>] [--seed <seed>]";
+const USAGE: &str = "usage: native [--scene <id>] [--integrator <id>] [--n <particles>] \
+                     [--seed <seed>] [--bench <seconds>]";
 
 struct Options {
     scene: String,
     integrator: Option<IntegratorKind>,
     count: usize,
     seed: u64,
+    bench: Option<f64>,
 }
 
 impl Options {
@@ -35,8 +39,9 @@ impl Options {
         let mut opts = Self {
             scene: "figure8".into(),
             integrator: None,
-            count: 10_000,
+            count: 0,
             seed: 1,
+            bench: None,
         };
         let usage = |msg: &str| -> ! {
             eprintln!("{msg}\n{USAGE}");
@@ -69,6 +74,13 @@ impl Options {
                         .parse()
                         .unwrap_or_else(|_| usage("--seed takes a number"))
                 }
+                "--bench" => {
+                    opts.bench = Some(
+                        value
+                            .parse()
+                            .unwrap_or_else(|_| usage("--bench takes seconds")),
+                    )
+                }
                 _ => usage(&format!("unknown option {arg}")),
             }
         }
@@ -86,14 +98,67 @@ struct Running {
     scene: Scene,
 }
 
+/// Accumulated timings for `--bench`.
+#[derive(Default)]
+struct Bench {
+    frames: u32,
+    sim_ms: Vec<f64>,
+    render_ms: Vec<f64>,
+}
+
+impl Bench {
+    fn record(&mut self, r: &Renderer) {
+        self.frames += 1;
+        self.sim_ms.extend(r.sim_time_ms());
+        self.render_ms.extend(r.gpu_time_ms());
+    }
+
+    fn report(&self, seconds: f64, s: &Running) {
+        let median = |v: &[f64]| {
+            let mut v = v.to_vec();
+            v.sort_by(f64::total_cmp);
+            v.get(v.len() / 2)
+                .map_or("n/a".to_string(), |m| format!("{m:.2} ms"))
+        };
+        println!(
+            "scene      {} ({} bodies)",
+            s.scene.id(),
+            s.scene.body_count()
+        );
+        println!("adapter    {}", s.gpu.adapter_label());
+        println!(
+            "frames     {} in {seconds:.1} s = {:.1} fps",
+            self.frames,
+            self.frames as f64 / seconds
+        );
+        println!("sim gpu    {} (median)", median(&self.sim_ms));
+        println!("render gpu {} (median)", median(&self.render_ms));
+        println!(
+            "sim time   {:.3} after {} steps",
+            s.scene.time(),
+            s.scene.total_steps()
+        );
+        if let Some(e) = s.scene.energy_error() {
+            println!("|dE/E0|    {e:.3e}");
+        }
+        if let Some((_, e)) = s.scene.gpu_run().and_then(|g| g.energies()) {
+            println!("2K/|W|     {:.4}", e.virial_ratio());
+        }
+    }
+}
+
 struct App {
     opts: Options,
     state: Option<Running>,
     dragging: bool,
+    panning: bool,
+    shift: bool,
     last_cursor: Option<(f64, f64)>,
     last_frame: Instant,
     stats_start: Instant,
     stats_frames: u32,
+    started: Instant,
+    bench: Bench,
 }
 
 impl App {
@@ -103,10 +168,14 @@ impl App {
             opts,
             state: None,
             dragging: false,
+            panning: false,
+            shift: false,
             last_cursor: None,
             last_frame: now,
             stats_start: now,
             stats_frames: 0,
+            started: now,
+            bench: Bench::default(),
         }
     }
 
@@ -118,21 +187,40 @@ impl App {
             return;
         }
         let fps = self.stats_frames as f64 / elapsed;
-        let gpu = s
-            .renderer
-            .gpu_time_ms()
-            .map_or("n/a".to_string(), |ms| format!("{ms:.2} ms"));
-        let what = match s.scene.simulation() {
+        let ms = |t: Option<f64>| t.map_or("n/a".to_string(), |ms| format!("{ms:.2} ms"));
+        let gpu = match s.renderer.sim_time_ms() {
             Some(sim) => format!(
-                "{} · {} · t {:.2} · |ΔE/E₀| {:.2e} · {:.2} t/s{}",
+                "sim {} + render {}",
+                ms(Some(sim)),
+                ms(s.renderer.gpu_time_ms())
+            ),
+            None => ms(s.renderer.gpu_time_ms()),
+        };
+        let paused = if s.scene.paused { " · paused" } else { "" };
+        let error = s
+            .scene
+            .energy_error()
+            .map_or("…".to_string(), |e| format!("{e:.2e}"));
+        let what = match (s.scene.simulation(), s.scene.gpu_run()) {
+            (Some(sim), _) => format!(
+                "{} · {} · t {:.2} · |ΔE/E₀| {error} · {:.2} t/s{paused}",
                 s.scene.id(),
                 sim.kind().label(),
                 sim.system.time,
-                sim.drift().energy,
                 s.scene.speed,
-                if s.scene.paused { " · paused" } else { "" }
             ),
-            None => format!("{} particles", s.renderer.point_count()),
+            (None, Some(g)) => format!(
+                "{} · N {} · t {:.2} · |ΔE/E₀| {error} · 2K/|W| {} · {} steps/frame{paused}",
+                s.scene.id(),
+                g.count(),
+                g.time(),
+                g.energies().map_or("…".to_string(), |(_, e)| format!(
+                    "{:.3}",
+                    e.virial_ratio()
+                )),
+                g.steps_per_frame,
+            ),
+            (None, None) => s.scene.id().to_string(),
         };
         s.window.set_title(&format!(
             "Astrophysics Sandbox — {what} · {fps:.0} fps · gpu {gpu} · {}",
@@ -191,6 +279,7 @@ impl ApplicationHandler for App {
 
         window.request_redraw();
         self.last_frame = Instant::now();
+        self.started = self.last_frame;
         self.state = Some(Running {
             window,
             gpu,
@@ -203,13 +292,33 @@ impl ApplicationHandler for App {
         let Some(s) = &mut self.state else { return };
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ModifiersChanged(m) => self.shift = m.state().shift_key(),
             WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
                 match event.logical_key.as_ref() {
                     Key::Named(NamedKey::Escape) => event_loop.exit(),
                     Key::Named(NamedKey::Space) => s.scene.paused = !s.scene.paused,
-                    Key::Named(NamedKey::ArrowUp) => s.scene.speed *= 1.5,
-                    Key::Named(NamedKey::ArrowDown) => s.scene.speed /= 1.5,
+                    Key::Named(NamedKey::ArrowUp) => match s.scene.gpu_run_mut() {
+                        Some(g) => g.steps_per_frame = (g.steps_per_frame + 1).min(64),
+                        None => s.scene.speed *= 1.5,
+                    },
+                    Key::Named(NamedKey::ArrowDown) => match s.scene.gpu_run_mut() {
+                        Some(g) => g.steps_per_frame = g.steps_per_frame.saturating_sub(1).max(1),
+                        None => s.scene.speed /= 1.5,
+                    },
                     Key::Character(c) if c.eq_ignore_ascii_case("r") => s.scene.reset(),
+                    Key::Character(c) if c.eq_ignore_ascii_case("b") => {
+                        let post = &mut s.renderer.post;
+                        post.bloom = if post.bloom > 0.0 { 0.0 } else { 0.6 };
+                    }
+                    Key::Character(c) if c.eq_ignore_ascii_case("t") => {
+                        let post = &mut s.renderer.post;
+                        let i = ToneMap::ALL
+                            .iter()
+                            .position(|t| *t == post.tonemap)
+                            .unwrap_or(0);
+                        post.tonemap = ToneMap::ALL[(i + 1) % ToneMap::ALL.len()];
+                        log::info!("tone mapping: {}", post.tonemap.id());
+                    }
                     Key::Character(c) => {
                         let index = c.parse::<usize>().ok().and_then(|d| d.checked_sub(1));
                         if let Some(kind) = index.and_then(|i| IntegratorKind::ALL.get(i)) {
@@ -220,18 +329,23 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::Resized(size) => s.gpu.resize(size.width, size.height),
-            WindowEvent::MouseInput {
-                state,
-                button: MouseButton::Left,
-                ..
-            } => {
-                self.dragging = state == ElementState::Pressed;
+            WindowEvent::MouseInput { state, button, .. } => {
+                let pressed = state == ElementState::Pressed;
+                match button {
+                    MouseButton::Left => self.dragging = pressed,
+                    MouseButton::Right | MouseButton::Middle => self.panning = pressed,
+                    _ => {}
+                }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let (true, Some((x, y))) = (self.dragging, self.last_cursor) {
-                    s.renderer
-                        .camera
-                        .orbit((position.x - x) as f32, (position.y - y) as f32);
+                if let Some((x, y)) = self.last_cursor {
+                    let (dx, dy) = ((position.x - x) as f32, (position.y - y) as f32);
+                    if self.panning || (self.dragging && self.shift) {
+                        let h = s.gpu.config.height as f32;
+                        s.renderer.camera.pan(dx, dy, h);
+                    } else if self.dragging {
+                        s.renderer.camera.orbit(dx, dy);
+                    }
                 }
                 self.last_cursor = Some((position.x, position.y));
             }
@@ -246,10 +360,19 @@ impl ApplicationHandler for App {
                 let now = Instant::now();
                 let dt = now.duration_since(self.last_frame).as_secs_f32().min(0.1);
                 self.last_frame = now;
-                s.scene.update(dt as f64);
-                s.scene.sync(&mut s.renderer, &s.gpu);
-                s.renderer.frame(&mut s.gpu, dt);
+                s.scene.frame(&mut s.renderer, &mut s.gpu, dt as f64);
                 s.window.request_redraw();
+                if let Some(seconds) = self.opts.bench {
+                    // Skip the first second: shader compilation, first readbacks.
+                    let elapsed = self.started.elapsed().as_secs_f64();
+                    if elapsed > 1.0 {
+                        self.bench.record(&s.renderer);
+                    }
+                    if elapsed > 1.0 + seconds {
+                        self.bench.report(elapsed - 1.0, s);
+                        event_loop.exit();
+                    }
+                }
                 self.update_title();
             }
             _ => {}

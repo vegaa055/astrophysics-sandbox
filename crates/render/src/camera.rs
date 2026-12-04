@@ -41,6 +41,16 @@ impl OrbitCamera {
         self.distance = (self.distance * (1.0 + delta * 0.001).clamp(0.5, 2.0)).clamp(0.05, 500.0);
     }
 
+    /// Slide the target in the view plane by a drag of (`dx_px`, `dy_px`) on
+    /// a viewport `viewport_h_px` tall, so the point under the cursor follows it.
+    pub fn pan(&mut self, dx_px: f32, dy_px: f32, viewport_h_px: f32) {
+        let world_per_px = 2.0 * self.distance * (0.5 * self.fov_y).tan() / viewport_h_px.max(1.0);
+        let forward = (self.target - self.eye()).normalize();
+        let right = forward.cross(Vec3::Y).normalize();
+        let up = right.cross(forward);
+        self.target += (-dx_px * right + dy_px * up) * world_per_px;
+    }
+
     pub fn update(&mut self, dt: f32) {
         self.yaw += self.auto_rotate * dt;
     }
@@ -87,6 +97,19 @@ mod tests {
         };
         let p = ndc(cam.view_proj(1.0), cam.target + Vec3::Y * 0.1);
         assert!(p.y > 0.0, "{p}");
+    }
+
+    #[test]
+    fn panning_moves_the_scene_with_the_cursor() {
+        let mut cam = OrbitCamera::default();
+        let p = Vec3::ZERO;
+        let before = ndc(cam.view_proj(1.0), p);
+        // Drag 100 px right and 50 px down on an 800 px viewport.
+        cam.pan(100.0, 50.0, 800.0);
+        let after = ndc(cam.view_proj(1.0), p);
+        let moved = (after - before) * 400.0; // NDC → px for an 800 px square
+        assert!((moved.x - 100.0).abs() < 1.0, "{moved}");
+        assert!((moved.y + 50.0).abs() < 1.0, "{moved}");
     }
 
     #[test]

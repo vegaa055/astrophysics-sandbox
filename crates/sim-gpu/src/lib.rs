@@ -1,0 +1,491 @@
+//! Large-N gravity on the GPU.
+//!
+//! [`GpuNBody`] keeps particles in storage buffers and advances them with a
+//! leapfrog (kick–drift–kick) integrator whose forces come from a tiled
+//! all-pairs WGSL kernel, O(N²) per step. Nothing is read back per frame:
+//! the renderer draws straight from [`GpuNBody::pos_buffer`] and
+//! [`GpuNBody::vel_buffer`]. Energy and momentum are reduced on the GPU and
+//! read back asynchronously whenever the previous readback has finished.
+//!
+//! Everything is f32 (WGSL has no f64), so a softening length is required.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use bytemuck::{Pod, Zeroable};
+use sim_core::Particles;
+use wgpu::util::DeviceExt;
+
+/// Threads per workgroup in every kernel (must match `WG` in nbody.wgsl).
+pub const WORKGROUP: u32 = 256;
+
+/// Integration parameters, in the simulation's units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct NBodyParams {
+    pub dt: f32,
+    /// Plummer softening ε (> 0).
+    pub softening: f32,
+    pub g: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct ParamsUniform {
+    n: u32,
+    dt: f32,
+    eps2: f32,
+    g: f32,
+}
+
+/// Global quantities reduced on the GPU (summed in f32).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Energies {
+    /// Simulation time of the measurement.
+    pub time: f64,
+    pub kinetic: f64,
+    /// Softened potential energy.
+    pub potential: f64,
+    pub momentum: [f64; 3],
+    pub mass: f64,
+}
+
+impl Energies {
+    pub fn total(&self) -> f64 {
+        self.kinetic + self.potential
+    }
+
+    /// 2K / |W|: 1 for a system in virial equilibrium.
+    pub fn virial_ratio(&self) -> f64 {
+        2.0 * self.kinetic / self.potential.abs()
+    }
+
+    /// |ΔE / E₀| relative to `base`.
+    pub fn energy_error(&self, base: &Energies) -> f64 {
+        ((self.total() - base.total()) / base.total()).abs()
+    }
+
+    fn from_sums(time: f64, sums: &[[f32; 4]]) -> Self {
+        let [k, w, m, _] = sums[0].map(f64::from);
+        let [px, py, pz, _] = sums[1].map(f64::from);
+        Self {
+            time,
+            kinetic: k,
+            potential: w,
+            momentum: [px, py, pz],
+            mass: m,
+        }
+    }
+}
+
+const IDLE: u8 = 0;
+const MAPPING: u8 = 1;
+const READY: u8 = 2;
+
+struct Pipelines {
+    kick_drift: wgpu::ComputePipeline,
+    forces: wgpu::ComputePipeline,
+    kick: wgpu::ComputePipeline,
+    reduce_partial: wgpu::ComputePipeline,
+    reduce_final: wgpu::ComputePipeline,
+}
+
+/// A gravitating system living in GPU memory.
+pub struct GpuNBody {
+    n: u32,
+    params: NBodyParams,
+    params_buf: wgpu::Buffer,
+    pos: wgpu::Buffer,
+    vel: wgpu::Buffer,
+    /// Only read back natively (tests); the kernels use it through the bind group.
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    acc: wgpu::Buffer,
+    sums: wgpu::Buffer,
+    staging: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+    pipelines: Pipelines,
+    /// Accelerations in `acc` match the current positions.
+    forces_ready: bool,
+    time: f64,
+    steps: u64,
+    readback: Arc<AtomicU8>,
+    /// A sums copy was encoded in the frame being built.
+    copy_encoded: bool,
+    pending_time: f64,
+    baseline: Option<Energies>,
+    latest: Option<Energies>,
+}
+
+impl GpuNBody {
+    /// Upload `particles`. `tags`, if given, is stored per particle in `vel.w`
+    /// for the renderer (e.g. a population index); otherwise 0.
+    pub fn new(
+        device: &wgpu::Device,
+        particles: &Particles,
+        tags: Option<&[f32]>,
+        params: NBodyParams,
+    ) -> Self {
+        let n = particles.len();
+        assert!(n > 0, "GpuNBody needs at least one particle");
+        assert!(params.softening > 0.0, "GPU gravity needs softening > 0");
+        let pos: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                let x = particles.pos[i].as_vec3();
+                [x.x, x.y, x.z, particles.mass[i] as f32]
+            })
+            .collect();
+        let vel: Vec<[f32; 4]> = (0..n)
+            .map(|i| {
+                let v = particles.vel[i].as_vec3();
+                [v.x, v.y, v.z, tags.map_or(0.0, |t| t[i])]
+            })
+            .collect();
+
+        let storage = |label, contents: &[u8], extra| {
+            device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: Some(label),
+                contents,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | extra,
+            })
+        };
+        let pos_buf = storage(
+            "nbody pos",
+            bytemuck::cast_slice(&pos),
+            wgpu::BufferUsages::COPY_DST,
+        );
+        let vel_buf = storage(
+            "nbody vel",
+            bytemuck::cast_slice(&vel),
+            wgpu::BufferUsages::COPY_DST,
+        );
+        let acc_buf = storage("nbody acc", &vec![0u8; n * 16], wgpu::BufferUsages::empty());
+        let groups = (n as u32).div_ceil(WORKGROUP) as usize;
+        let partials = storage(
+            "nbody partial sums",
+            &vec![0u8; groups * 32],
+            wgpu::BufferUsages::empty(),
+        );
+        let sums = storage("nbody sums", &[0u8; 32], wgpu::BufferUsages::empty());
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("nbody sums readback"),
+            size: 32,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let params_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("nbody params"),
+            contents: bytemuck::bytes_of(&Self::uniform(n as u32, params)),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+        });
+
+        let storage_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: false },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("nbody layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                storage_entry(1),
+                storage_entry(2),
+                storage_entry(3),
+                storage_entry(4),
+                storage_entry(5),
+            ],
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("nbody bind group"),
+            layout: &layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: pos_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: vel_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: acc_buf.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: partials.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 5,
+                    resource: sums.as_entire_binding(),
+                },
+            ],
+        });
+
+        let module = device.create_shader_module(wgpu::include_wgsl!("nbody.wgsl"));
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("nbody pipeline layout"),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let pipeline = |entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(entry),
+                layout: Some(&pipeline_layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let pipelines = Pipelines {
+            kick_drift: pipeline("kick_drift"),
+            forces: pipeline("forces"),
+            kick: pipeline("kick"),
+            reduce_partial: pipeline("reduce_partial"),
+            reduce_final: pipeline("reduce_final"),
+        };
+
+        Self {
+            n: n as u32,
+            params,
+            params_buf,
+            pos: pos_buf,
+            vel: vel_buf,
+            acc: acc_buf,
+            sums,
+            staging,
+            bind_group,
+            pipelines,
+            forces_ready: false,
+            time: 0.0,
+            steps: 0,
+            readback: Arc::new(AtomicU8::new(IDLE)),
+            copy_encoded: false,
+            pending_time: 0.0,
+            baseline: None,
+            latest: None,
+        }
+    }
+
+    fn uniform(n: u32, p: NBodyParams) -> ParamsUniform {
+        ParamsUniform {
+            n,
+            dt: p.dt,
+            eps2: p.softening * p.softening,
+            g: p.g,
+        }
+    }
+
+    /// Change dt, softening or G without restarting. A softening change
+    /// alters the potential, so the energy baseline is re-measured.
+    pub fn set_params(&mut self, queue: &wgpu::Queue, params: NBodyParams) {
+        assert!(params.softening > 0.0, "GPU gravity needs softening > 0");
+        if params.softening != self.params.softening || params.g != self.params.g {
+            self.forces_ready = false;
+            self.baseline = None;
+        }
+        self.params = params;
+        queue.write_buffer(
+            &self.params_buf,
+            0,
+            bytemuck::bytes_of(&Self::uniform(self.n, params)),
+        );
+    }
+
+    pub fn params(&self) -> NBodyParams {
+        self.params
+    }
+
+    pub fn len(&self) -> u32 {
+        self.n
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.n == 0
+    }
+
+    pub fn time(&self) -> f64 {
+        self.time
+    }
+
+    pub fn steps(&self) -> u64 {
+        self.steps
+    }
+
+    /// Positions and masses, `array<vec4<f32>>` of (x, y, z, m).
+    pub fn pos_buffer(&self) -> &wgpu::Buffer {
+        &self.pos
+    }
+
+    /// Velocities and tags, `array<vec4<f32>>` of (vx, vy, vz, tag).
+    pub fn vel_buffer(&self) -> &wgpu::Buffer {
+        &self.vel
+    }
+
+    /// The first measurement of the run (taken before the first step).
+    pub fn baseline(&self) -> Option<Energies> {
+        self.baseline
+    }
+
+    /// The most recent measurement.
+    pub fn latest(&self) -> Option<Energies> {
+        self.latest
+    }
+
+    /// Encode `steps` leapfrog steps in one compute pass, plus an energy
+    /// reduction when the previous readback has completed. Returns the steps
+    /// actually encoded: the very first call only computes initial forces
+    /// and measures the baseline, so the baseline is taken at t = 0.
+    pub fn encode(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        steps: u32,
+        timestamp_writes: Option<wgpu::ComputePassTimestampWrites<'_>>,
+    ) -> u32 {
+        self.collect();
+        let first = !self.forces_ready;
+        let steps = if first && self.baseline.is_none() {
+            0
+        } else {
+            steps
+        };
+        let measure = self.readback.load(Ordering::Acquire) == IDLE;
+        let groups = self.n.div_ceil(WORKGROUP);
+        {
+            let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                label: Some("nbody"),
+                timestamp_writes,
+            });
+            pass.set_bind_group(0, &self.bind_group, &[]);
+            let p = &self.pipelines;
+            if first {
+                pass.set_pipeline(&p.forces);
+                pass.dispatch_workgroups(groups, 1, 1);
+            }
+            for _ in 0..steps {
+                for pipeline in [&p.kick_drift, &p.forces, &p.kick] {
+                    pass.set_pipeline(pipeline);
+                    pass.dispatch_workgroups(groups, 1, 1);
+                }
+            }
+            if measure {
+                pass.set_pipeline(&p.reduce_partial);
+                pass.dispatch_workgroups(groups, 1, 1);
+                pass.set_pipeline(&p.reduce_final);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+        }
+        self.forces_ready = true;
+        self.time += steps as f64 * self.params.dt as f64;
+        self.steps += steps as u64;
+        if measure {
+            encoder.copy_buffer_to_buffer(&self.sums, 0, &self.staging, 0, None);
+            self.copy_encoded = true;
+            self.pending_time = self.time;
+        }
+        steps
+    }
+
+    /// Start the asynchronous readback of the measurement encoded this frame.
+    /// Call after the command buffer from [`encode`](Self::encode) is submitted.
+    pub fn after_submit(&mut self) {
+        if !self.copy_encoded {
+            return;
+        }
+        self.copy_encoded = false;
+        self.readback.store(MAPPING, Ordering::Release);
+        let state = self.readback.clone();
+        self.staging.map_async(wgpu::MapMode::Read, .., move |r| {
+            state.store(if r.is_ok() { READY } else { IDLE }, Ordering::Release);
+        });
+    }
+
+    /// Pick up a finished readback, if any. Called by `encode`; call it
+    /// yourself to refresh [`latest`](Self::latest) between encodes.
+    pub fn collect(&mut self) -> Option<Energies> {
+        if self.readback.load(Ordering::Acquire) != READY {
+            return None;
+        }
+        let e = {
+            let view = self.staging.get_mapped_range(..).ok()?;
+            let sums: &[[f32; 4]] = bytemuck::cast_slice(&view);
+            Energies::from_sums(self.pending_time, sums)
+        };
+        self.staging.unmap();
+        self.readback.store(IDLE, Ordering::Release);
+        if self.baseline.is_none() {
+            self.baseline = Some(e);
+        }
+        self.latest = Some(e);
+        Some(e)
+    }
+
+    /// Copy positions, velocities and accelerations back to the CPU,
+    /// blocking until done. For tests and tools, not for the frame loop.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn read_state_blocking(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> GpuState {
+        let size = self.n as u64 * 16;
+        let staging: Vec<wgpu::Buffer> = (0..3)
+            .map(|_| {
+                device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("state readback"),
+                    size,
+                    usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                })
+            })
+            .collect();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        for (src, dst) in [&self.pos, &self.vel, &self.acc].into_iter().zip(&staging) {
+            encoder.copy_buffer_to_buffer(src, 0, dst, 0, None);
+        }
+        queue.submit([encoder.finish()]);
+        for b in &staging {
+            b.map_async(wgpu::MapMode::Read, .., |r| r.expect("map failed"));
+        }
+        device
+            .poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: None,
+            })
+            .expect("device poll failed");
+        let read = |b: &wgpu::Buffer| -> Vec<[f32; 4]> {
+            let v = bytemuck::cast_slice(&b.get_mapped_range(..).expect("mapped")).to_vec();
+            b.unmap();
+            v
+        };
+        GpuState {
+            pos: read(&staging[0]),
+            vel: read(&staging[1]),
+            acc: read(&staging[2]),
+        }
+    }
+}
+
+/// A CPU copy of the GPU particle state.
+#[derive(Clone, Debug)]
+pub struct GpuState {
+    /// (x, y, z, m)
+    pub pos: Vec<[f32; 4]>,
+    /// (vx, vy, vz, tag)
+    pub vel: Vec<[f32; 4]>,
+    /// (ax, ay, az, φ)
+    pub acc: Vec<[f32; 4]>,
+}

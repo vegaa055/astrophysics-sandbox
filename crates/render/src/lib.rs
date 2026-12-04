@@ -2,10 +2,12 @@
 
 mod camera;
 mod gpu;
+mod post;
 mod renderer;
 mod timer;
 
 pub use camera::OrbitCamera;
 pub use gpu::Gpu;
-pub use renderer::{PointVertex, Renderer, auto_brightness};
+pub use post::{PostSettings, ToneMap};
+pub use renderer::{ColorMode, ParticleSource, PointVertex, Renderer, auto_brightness};
 pub use wgpu;

@@ -11,7 +11,7 @@
 
     <aside id="panel" hidden>
       <div class="title">
-        <span>Astrophysics Sandbox <span class="phase">phase 1</span></span>
+        <span>Astrophysics Sandbox <span class="phase">phase 2</span></span>
         <button id="collapse" type="button" aria-expanded="true" aria-controls="panel-body" title="Hide panel">–</button>
       </div>
       <div id="panel-body">
@@ -21,7 +21,7 @@
         </label>
         <p id="description"></p>
 
-        <section id="sim-controls">
+        <section id="few-controls">
           <label class="row">
             <span>integrator</span>
             <select id="integrator"></select>
@@ -35,36 +35,67 @@
             <input id="speed" type="range" min="-1" max="3" step="0.01" />
             <output id="speed-value"></output>
           </label>
-          <div class="buttons">
-            <button id="pause" type="button">Pause</button>
-            <button id="reset" type="button">Reset</button>
-          </div>
-
-          <dl class="stats">
-            <dt>time</dt><dd id="stat-time">–</dd>
-            <dt>steps / frame</dt><dd id="stat-steps">–</dd>
-            <dt>last step</dt><dd id="stat-dt">–</dd>
-            <dt>|ΔE/E₀|</dt><dd id="stat-energy">–</dd>
-            <dt>|ΔL|/L</dt><dd id="stat-angmom">–</dd>
-          </dl>
-
-          <figure class="plot">
-            <figcaption>Energy error |ΔE/E₀| (log scale)</figcaption>
-            <div class="plot-area">
-              <canvas id="energy-plot" aria-label="Energy error against time"></canvas>
-              <div id="plot-tooltip" class="tooltip" hidden></div>
-            </div>
-          </figure>
         </section>
 
-        <section id="static-controls">
+        <section id="gpu-controls">
           <label class="row">
             <span>particles</span>
-            <select id="count">
-              <option value="1000">1k</option>
-              <option value="10000" selected>10k</option>
-              <option value="100000">100k</option>
-              <option value="1000000">1M</option>
+            <select id="count"></select>
+          </label>
+          <label class="row">
+            <span>steps/frame</span>
+            <input id="steps" type="range" min="1" max="16" step="1" />
+            <output id="steps-value"></output>
+          </label>
+          <label class="row">
+            <span>step dt</span>
+            <input id="gpu-dt" type="number" step="any" min="0" inputmode="decimal" />
+          </label>
+          <label class="row">
+            <span>softening ε</span>
+            <input id="softening" type="number" step="any" min="0" inputmode="decimal" />
+          </label>
+        </section>
+
+        <div class="buttons">
+          <button id="pause" type="button">Pause</button>
+          <button id="reset" type="button">Reset</button>
+        </div>
+
+        <dl class="stats">
+          <dt>time</dt><dd id="stat-time">–</dd>
+          <dt>steps / frame</dt><dd id="stat-steps">–</dd>
+          <dt data-few>last step</dt><dd data-few id="stat-dt">–</dd>
+          <dt>|ΔE/E₀|</dt><dd id="stat-energy">–</dd>
+          <dt data-few>|ΔL|/L</dt><dd data-few id="stat-angmom">–</dd>
+          <dt data-gpu>2K/|W|</dt><dd data-gpu id="stat-virial">–</dd>
+        </dl>
+
+        <figure class="plot">
+          <figcaption>Energy error |ΔE/E₀| (log scale)</figcaption>
+          <div class="plot-area">
+            <canvas id="energy-plot" aria-label="Energy error against time"></canvas>
+            <div id="plot-tooltip" class="tooltip" hidden></div>
+          </div>
+        </figure>
+
+        <section class="look">
+          <label class="row">
+            <span>exposure</span>
+            <input id="exposure" type="range" min="-2" max="2" step="0.01" />
+            <output id="exposure-value"></output>
+          </label>
+          <label class="row">
+            <span>bloom</span>
+            <input id="bloom" type="range" min="0" max="1.5" step="0.01" />
+            <output id="bloom-value"></output>
+          </label>
+          <label class="row">
+            <span>tone map</span>
+            <select id="tonemap">
+              <option value="agx">AgX</option>
+              <option value="aces">ACES</option>
+              <option value="none">none (clip)</option>
             </select>
           </label>
         </section>
@@ -73,9 +104,10 @@
           <dt>adapter</dt><dd id="perf-adapter">–</dd>
           <dt>fps</dt><dd id="perf-fps">–</dd>
           <dt>frame (cpu)</dt><dd id="perf-cpu">–</dd>
-          <dt>pass (gpu)</dt><dd id="perf-gpu">–</dd>
+          <dt data-gpu>simulation (gpu)</dt><dd data-gpu id="perf-sim">–</dd>
+          <dt>render (gpu)</dt><dd id="perf-gpu">–</dd>
         </dl>
-        <div class="hint">drag to orbit · scroll to zoom · space pause · R reset</div>
+        <div class="hint">drag to orbit · right- or shift-drag to pan · scroll to zoom · space pause · R reset</div>
       </div>
     </aside>
 

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/sim-core", "crates/render", "crates/scene", "crates/web", "crates/native"]
+members = ["crates/sim-core", "crates/sim-gpu", "crates/render", "crates/scene", "crates/web", "crates/native"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ rust-version = "1.88"
 
 [workspace.dependencies]
 sim-core = { path = "crates/sim-core" }
+sim-gpu = { path = "crates/sim-gpu" }
 render = { path = "crates/render" }
 scene = { path = "crates/scene" }
 wgpu = "30.0.2"

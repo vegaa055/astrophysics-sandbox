@@ -1,0 +1,15 @@
+[package]
+name = "sim-gpu"
+description = "Large-N gravity on the GPU: WGSL compute kernels driven through wgpu"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+sim-core.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+
+[dev-dependencies]
+pollster = "1.0.3"

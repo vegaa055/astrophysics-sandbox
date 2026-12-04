@@ -1,28 +1,12 @@
 // Orbit trails as line segments between consecutive samples. The storage
 // buffer holds `trail_len` samples per body, oldest first; segment k of a
-// body joins samples k and k + 1 and fades with age.
+// body joins samples k and k + 1 and fades with age. Prepended with common.wgsl.
 
-struct Camera {
-    view_proj: mat4x4<f32>,
-    viewport: vec2<f32>,
-    point_size_px: f32,
-    brightness: f32,
-    trail_len: u32,
-    trail_brightness: f32,
-}
-
-@group(0) @binding(0) var<uniform> camera: Camera;
 @group(0) @binding(1) var<storage, read> samples: array<vec4<f32>>;
 
 struct Out {
     @builtin(position) pos: vec4<f32>,
     @location(0) color: vec3<f32>,
-}
-
-fn palette(t: f32) -> vec3<f32> {
-    let warm = vec3<f32>(1.0, 0.55, 0.25);
-    let hot = vec3<f32>(0.55, 0.7, 1.0);
-    return mix(warm, hot, clamp(t, 0.0, 1.0));
 }
 
 @vertex

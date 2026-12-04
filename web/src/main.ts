@@ -2,7 +2,6 @@ import init, { App } from "./wasm/sandbox.js";
 import { EnergyPlot, formatTime } from "./energy-plot";
 
 const DEFAULT_SCENE = "figure8";
-const DEFAULT_COUNT = 10_000;
 const SEED = 1n;
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -12,27 +11,38 @@ const panel = $("panel");
 const ui = {
   scene: $<HTMLSelectElement>("scene"),
   description: $("description"),
-  simControls: $("sim-controls"),
-  staticControls: $("static-controls"),
+  fewControls: $("few-controls"),
+  gpuControls: $("gpu-controls"),
   integrator: $<HTMLSelectElement>("integrator"),
   paramLabel: $("param-label"),
   param: $<HTMLInputElement>("param"),
   speed: $<HTMLInputElement>("speed"),
   speedValue: $<HTMLOutputElement>("speed-value"),
+  count: $<HTMLSelectElement>("count"),
+  steps: $<HTMLInputElement>("steps"),
+  stepsValue: $<HTMLOutputElement>("steps-value"),
+  gpuDt: $<HTMLInputElement>("gpu-dt"),
+  softening: $<HTMLInputElement>("softening"),
   pause: $<HTMLButtonElement>("pause"),
   reset: $<HTMLButtonElement>("reset"),
-  count: $<HTMLSelectElement>("count"),
+  exposure: $<HTMLInputElement>("exposure"),
+  exposureValue: $<HTMLOutputElement>("exposure-value"),
+  bloom: $<HTMLInputElement>("bloom"),
+  bloomValue: $<HTMLOutputElement>("bloom-value"),
+  tonemap: $<HTMLSelectElement>("tonemap"),
   stat: {
     time: $("stat-time"),
     steps: $("stat-steps"),
     dt: $("stat-dt"),
     energy: $("stat-energy"),
     angmom: $("stat-angmom"),
+    virial: $("stat-virial"),
   },
   perf: {
     adapter: $("perf-adapter"),
     fps: $("perf-fps"),
     cpu: $("perf-cpu"),
+    sim: $("perf-sim"),
     gpu: $("perf-gpu"),
   },
 };
@@ -68,22 +78,39 @@ function fitCanvas(maxDim: number): [number, number] {
   return [w, h];
 }
 
-const fmtExp = (x: number) => (x === 0 ? "0" : x.toExponential(2));
+const fmtExp = (x: number | undefined) => (x === undefined ? "…" : x === 0 ? "0" : x.toExponential(2));
+const fmtMs = (x: number | undefined) => (x === undefined ? "n/a" : `${x.toFixed(2)} ms`);
+const fmtCount = (n: number) => (n % 1024 === 0 ? `${n / 1024}k` : n.toLocaleString());
 
-/** URL state: ?scene=…&integrator=…&n=… */
+/** URL state: ?scene=…&integrator=… (few-body) or ?scene=…&n=… (GPU). */
 const params = new URLSearchParams(location.search);
 function writeUrl(app: App) {
   const url = new URL(location.href);
   url.search = "";
   url.searchParams.set("scene", app.scene_id);
-  if (app.is_simulation && app.integrator) url.searchParams.set("integrator", app.integrator);
-  if (!app.is_simulation) url.searchParams.set("n", ui.count.value);
+  if (app.is_few_body && app.integrator) url.searchParams.set("integrator", app.integrator);
+  if (app.is_gpu) url.searchParams.set("n", String(app.count));
   history.replaceState(null, "", url);
 }
 
+/** ?n=… for GPU scenes; 0 means the scene's default. */
 function requestedCount(): number {
   const n = Number(params.get("n"));
-  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 4_000_000) : DEFAULT_COUNT;
+  return Number.isFinite(n) && n > 0 ? Math.min(Math.floor(n), 1 << 20) : 0;
+}
+
+/** Fill the particle-count menu for a GPU scene, selecting `selected`. */
+function fillCounts(sceneId: string, selected: number) {
+  ui.count.replaceChildren();
+  const counts = [...App.gpu_counts(sceneId)];
+  if (selected > 0 && !counts.includes(selected)) counts.push(selected);
+  counts.sort((a, b) => a - b);
+  for (const n of counts) {
+    const option = new Option(fmtCount(n), String(n));
+    option.title = n.toLocaleString();
+    ui.count.add(option);
+  }
+  ui.count.value = String(selected);
 }
 
 async function main() {
@@ -95,16 +122,15 @@ async function main() {
   const sceneIds = App.scene_ids();
   const sceneParam = params.get("scene");
   const initialScene = sceneParam && sceneIds.includes(sceneParam) ? sceneParam : DEFAULT_SCENE;
-  const count = requestedCount();
 
   let app: App;
   try {
-    app = await App.create(canvas, initialScene, count, SEED);
+    app = await App.create(canvas, initialScene, requestedCount(), SEED);
   } catch (e) {
     fail(`Could not start the renderer: ${e instanceof Error ? e.message : String(e)}`);
   }
   const integratorParam = params.get("integrator");
-  if (app.is_simulation && integratorParam && App.integrator_ids().includes(integratorParam)) {
+  if (app.is_few_body && integratorParam && App.integrator_ids().includes(integratorParam)) {
     app.set_integrator(integratorParam, undefined);
   }
 
@@ -113,27 +139,42 @@ async function main() {
   // ---- menus ----
   for (const id of sceneIds) ui.scene.add(new Option(App.scene_label(id), id));
   for (const id of App.integrator_ids()) ui.integrator.add(new Option(App.integrator_label(id), id));
-  if (![...ui.count.options].some((o) => Number(o.value) === count)) {
-    ui.count.add(new Option(count.toLocaleString(), String(count)));
-  }
-  ui.count.value = String(count);
 
   // ---- panel state from the app ----
+  const showKind = () => {
+    ui.fewControls.hidden = !app.is_few_body;
+    ui.gpuControls.hidden = !app.is_gpu;
+    for (const el of document.querySelectorAll<HTMLElement>("[data-few]")) el.hidden = !app.is_few_body;
+    for (const el of document.querySelectorAll<HTMLElement>("[data-gpu]")) el.hidden = !app.is_gpu;
+  };
   const refreshPanel = () => {
     ui.scene.value = app.scene_id;
     ui.description.textContent = app.description;
-    ui.simControls.hidden = !app.is_simulation;
-    ui.staticControls.hidden = app.is_simulation;
-    if (app.is_simulation && app.integrator) {
+    showKind();
+    if (app.is_few_body && app.integrator) {
       ui.integrator.value = app.integrator;
       const adaptive = App.integrator_is_adaptive(app.integrator);
       ui.paramLabel.textContent = adaptive ? "accuracy η" : "step dt";
       ui.param.value = String(app.param);
       ui.speed.value = String(Math.log10(Math.max(app.speed, 0.1)));
       ui.speedValue.textContent = `${app.speed.toPrecision(2)} t/s`;
-      ui.pause.textContent = app.paused ? "Play" : "Pause";
     }
+    if (app.is_gpu) {
+      fillCounts(app.scene_id, app.count);
+      ui.steps.value = String(app.steps_per_frame);
+      ui.stepsValue.textContent = String(app.steps_per_frame);
+      ui.gpuDt.value = String(Number(app.gpu_dt.toPrecision(4)));
+      ui.softening.value = String(Number(app.softening.toPrecision(4)));
+    }
+    ui.pause.textContent = app.paused ? "Play" : "Pause";
     writeUrl(app);
+  };
+  const refreshLook = () => {
+    ui.exposure.value = String(Math.log2(app.exposure));
+    ui.exposureValue.textContent = `${app.exposure.toFixed(2)}×`;
+    ui.bloom.value = String(app.bloom);
+    ui.bloomValue.textContent = app.bloom === 0 ? "off" : app.bloom.toFixed(2);
+    ui.tonemap.value = app.tonemap;
   };
   const restartRun = () => {
     plot.reset();
@@ -141,7 +182,7 @@ async function main() {
   };
 
   ui.scene.addEventListener("change", () => {
-    app.load_scene(ui.scene.value, Number(ui.count.value), SEED);
+    app.load_scene(ui.scene.value, 0, SEED);
     restartRun();
   });
   ui.count.addEventListener("change", () => {
@@ -161,6 +202,35 @@ async function main() {
     app.speed = 10 ** Number(ui.speed.value);
     ui.speedValue.textContent = `${app.speed.toPrecision(2)} t/s`;
   });
+  ui.steps.addEventListener("input", () => {
+    app.steps_per_frame = Number(ui.steps.value);
+    ui.stepsValue.textContent = ui.steps.value;
+  });
+  const applyGpuParams = () => {
+    const dt = Number(ui.gpuDt.value);
+    const eps = Number(ui.softening.value);
+    if (Number.isFinite(dt) && dt > 0 && Number.isFinite(eps) && eps > 0) {
+      app.set_gpu_params(dt, eps);
+      // A new softening changes the potential, so the energy baseline restarts.
+      plot.reset();
+    }
+    refreshPanel();
+  };
+  ui.gpuDt.addEventListener("change", applyGpuParams);
+  ui.softening.addEventListener("change", applyGpuParams);
+
+  ui.exposure.addEventListener("input", () => {
+    app.exposure = 2 ** Number(ui.exposure.value);
+    refreshLook();
+  });
+  ui.bloom.addEventListener("input", () => {
+    app.bloom = Number(ui.bloom.value);
+    refreshLook();
+  });
+  ui.tonemap.addEventListener("change", () => {
+    app.tonemap = ui.tonemap.value;
+  });
+
   const togglePause = () => {
     app.paused = !app.paused;
     ui.pause.textContent = app.paused ? "Play" : "Pause";
@@ -181,7 +251,7 @@ async function main() {
   ui.reset.addEventListener("click", reset);
   window.addEventListener("keydown", (e) => {
     const target = e.target as HTMLElement;
-    if (target.matches("input, select, textarea") || !app.is_simulation) return;
+    if (target.matches("input, select, textarea")) return;
     if (e.code === "Space") {
       e.preventDefault();
       togglePause();
@@ -196,22 +266,26 @@ async function main() {
   const { vendor, architecture, description } = adapter.info;
   ui.perf.adapter.textContent = [vendor, architecture].filter(Boolean).join(" ") || description || app.adapter;
   refreshPanel();
+  refreshLook();
 
-  // ---- view input ----
+  // ---- view input: left-drag orbits, right/middle or shift-drag pans ----
   new ResizeObserver(() => {
     const [w, h] = fitCanvas(maxDim);
     app.resize(w, h);
   }).observe(canvas);
 
-  let dragging = false;
+  let drag: "orbit" | "pan" | null = null;
+  canvas.addEventListener("contextmenu", (e) => e.preventDefault());
   canvas.addEventListener("pointerdown", (e) => {
-    dragging = true;
+    drag = e.button === 0 && !e.shiftKey ? "orbit" : "pan";
     canvas.setPointerCapture(e.pointerId);
   });
-  canvas.addEventListener("pointerup", () => (dragging = false));
-  canvas.addEventListener("pointercancel", () => (dragging = false));
+  canvas.addEventListener("pointerup", () => (drag = null));
+  canvas.addEventListener("pointercancel", () => (drag = null));
   canvas.addEventListener("pointermove", (e) => {
-    if (dragging) app.orbit(e.movementX, e.movementY);
+    const dpr = window.devicePixelRatio || 1;
+    if (drag === "orbit") app.orbit(e.movementX, e.movementY);
+    else if (drag === "pan") app.pan(e.movementX * dpr, e.movementY * dpr);
   });
   canvas.addEventListener(
     "wheel",
@@ -227,8 +301,10 @@ async function main() {
   let last = performance.now();
   let frames = 0;
   let cpuSum = 0;
+  let stepSum = 0;
   let statsTime = last;
   let plotTime = last;
+  let lastEnergyTime: number | undefined;
 
   const tick = (now: number) => {
     const dt = Math.min((now - last) / 1000, 0.1);
@@ -238,31 +314,42 @@ async function main() {
     app.frame(dt);
     cpuSum += performance.now() - t0;
     frames++;
+    stepSum += app.steps_last_frame;
 
-    if (app.is_simulation) {
-      plot.push(app.time, app.energy_error);
-      if (now - plotTime >= 100) {
-        plot.draw();
-        plotTime = now;
-      }
+    // GPU scenes measure energy asynchronously: plot each measurement once.
+    const et = app.energy_time;
+    const error = app.energy_error;
+    if (et !== undefined && error !== undefined && et !== lastEnergyTime) {
+      plot.push(et, error);
+      lastEnergyTime = et;
+    }
+    if (now - plotTime >= 100) {
+      plot.draw();
+      plotTime = now;
     }
 
     if (now - statsTime >= 250) {
       const elapsed = (now - statsTime) / 1000;
       ui.perf.fps.textContent = (frames / elapsed).toFixed(0);
-      ui.perf.cpu.textContent = `${(cpuSum / frames).toFixed(2)} ms`;
-      const gpu = app.gpu_time_ms;
-      ui.perf.gpu.textContent = gpu === undefined ? "n/a" : `${gpu.toFixed(2)} ms`;
-      if (app.is_simulation) {
-        ui.stat.time.textContent = formatTime(app.time);
+      ui.perf.cpu.textContent = fmtMs(cpuSum / frames);
+      ui.perf.gpu.textContent = fmtMs(app.gpu_time_ms);
+      ui.stat.time.textContent = formatTime(app.time);
+      ui.stat.energy.textContent = fmtExp(app.energy_error);
+      if (app.is_few_body) {
         ui.stat.steps.textContent = app.capped ? `${app.steps_last_frame} (capped)` : String(app.steps_last_frame);
         ui.stat.steps.classList.toggle("warn", app.capped);
         ui.stat.dt.textContent = fmtExp(app.last_dt);
-        ui.stat.energy.textContent = fmtExp(app.energy_error);
         ui.stat.angmom.textContent = fmtExp(app.angular_momentum_error);
+      } else {
+        ui.stat.steps.textContent = (stepSum / frames).toFixed(1);
+        ui.stat.steps.classList.remove("warn");
+        const q = app.virial_ratio;
+        ui.stat.virial.textContent = q === undefined ? "…" : q.toFixed(3);
+        ui.perf.sim.textContent = fmtMs(app.sim_time_ms);
       }
       frames = 0;
       cpuSum = 0;
+      stepSum = 0;
       statsTime = now;
     }
     requestAnimationFrame(tick);

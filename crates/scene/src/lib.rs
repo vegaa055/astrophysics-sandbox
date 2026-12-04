@@ -1,20 +1,17 @@
-//! What is on screen: either a static star field or a live few-body
-//! simulation with orbit trails. Shared by the browser and desktop builds.
+//! What is on screen: a few-body simulation on the CPU with orbit trails, or
+//! a large-N system integrated on the GPU. Shared by the browser and desktop
+//! builds, which call [`Scene::frame`] once per displayed frame.
 
+mod gpu;
 mod trails;
 
 use render::{Gpu, OrbitCamera, PointVertex, Renderer};
+use sim_core::Simulation;
 use sim_core::integrators::IntegratorKind;
 use sim_core::presets::{self, Preset};
-use sim_core::{Simulation, ic};
 
+pub use gpu::{GPU_PRESETS, GpuPreset, GpuRun};
 use trails::Trails;
-
-/// Id of the static Plummer-sphere scene (not a simulation preset).
-pub const STATIC_CLUSTER_ID: &str = "plummer";
-
-/// Speed (N-body units) that maps to the hottest colour in the static cluster.
-const SPEED_SCALE: f64 = 1.2;
 /// Trail samples kept per body.
 const TRAIL_SAMPLES: usize = 900;
 /// Trail samples per wall-clock second at the preset's default speed, so a
@@ -29,24 +26,26 @@ pub const MAX_STEPS_PER_FRAME: usize = 20_000;
 pub struct SceneInfo {
     pub id: &'static str,
     pub label: &'static str,
+    /// Integrated on the GPU (large N) rather than the CPU (few-body).
+    pub gpu: bool,
 }
 
-/// Every scene, simulation presets first.
+/// Every scene: few-body presets first, then GPU scenes.
 pub fn catalog() -> Vec<SceneInfo> {
-    presets::PRESETS
-        .iter()
-        .map(|p| SceneInfo {
-            id: p.id,
-            label: p.label,
-        })
-        .chain([SceneInfo {
-            id: STATIC_CLUSTER_ID,
-            label: "Plummer sphere (static)",
-        }])
-        .collect()
+    let few = presets::PRESETS.iter().map(|p| SceneInfo {
+        id: p.id,
+        label: p.label,
+        gpu: false,
+    });
+    let many = GPU_PRESETS.iter().map(|p| SceneInfo {
+        id: p.id,
+        label: p.label,
+        gpu: true,
+    });
+    few.chain(many).collect()
 }
 
-/// What happened during the last [`Scene::update`].
+/// What happened during the last [`Scene::frame`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct FrameStats {
     pub steps: usize,
@@ -96,25 +95,29 @@ impl FewBody {
 }
 
 pub enum Content {
-    Static { count: usize, seed: u64 },
     FewBody(Box<FewBody>),
+    Gpu(Box<GpuRun>),
 }
 
 pub struct Scene {
     pub content: Content,
     pub paused: bool,
-    /// Simulation time per second of wall-clock time.
+    /// Few-body scenes: simulation time per second of wall-clock time.
+    /// (GPU scenes advance a fixed number of steps per frame instead.)
     pub speed: f64,
     pub last_frame: FrameStats,
-    /// Points need re-uploading (new scene or reset).
+    /// The renderer needs new points, trails or particle buffers (new
+    /// scene, reset, or first frame).
     dirty: bool,
 }
 
 impl Scene {
-    /// Load a scene by id: a simulation preset or [`STATIC_CLUSTER_ID`].
+    /// Load a scene by id. `count` (0 = the preset's default) and `seed`
+    /// apply to GPU scenes.
     pub fn load(id: &str, count: usize, seed: u64) -> Option<Self> {
-        if id == STATIC_CLUSTER_ID {
-            return Some(Self::with_content(Content::Static { count, seed }, 0.0));
+        if let Some(preset) = gpu::find(id) {
+            let run = GpuRun::new(preset, count, seed);
+            return Some(Self::with_content(Content::Gpu(Box::new(run)), 0.0));
         }
         let preset = presets::find(id)?;
         let sim = preset.simulation();
@@ -143,25 +146,67 @@ impl Scene {
 
     pub fn id(&self) -> &'static str {
         match &self.content {
-            Content::Static { .. } => STATIC_CLUSTER_ID,
             Content::FewBody(f) => f.preset.id,
+            Content::Gpu(g) => g.preset.id,
         }
     }
 
     pub fn description(&self) -> &'static str {
         match &self.content {
-            Content::Static { .. } => {
-                "A Plummer sphere sampled in Hénon units, drawn but not yet \
-                 evolved: large-N GPU gravity arrives in Phase 2."
-            }
             Content::FewBody(f) => f.preset.description,
+            Content::Gpu(g) => g.preset.description,
         }
     }
 
     pub fn few_body(&self) -> Option<&FewBody> {
         match &self.content {
             Content::FewBody(f) => Some(f),
-            Content::Static { .. } => None,
+            Content::Gpu(_) => None,
+        }
+    }
+
+    pub fn gpu_run(&self) -> Option<&GpuRun> {
+        match &self.content {
+            Content::Gpu(g) => Some(g),
+            Content::FewBody(_) => None,
+        }
+    }
+
+    pub fn gpu_run_mut(&mut self) -> Option<&mut GpuRun> {
+        match &mut self.content {
+            Content::Gpu(g) => Some(g),
+            Content::FewBody(_) => None,
+        }
+    }
+
+    /// Simulation time.
+    pub fn time(&self) -> f64 {
+        match &self.content {
+            Content::FewBody(f) => f.sim.system.time,
+            Content::Gpu(g) => g.time(),
+        }
+    }
+
+    /// Integration steps since the start of the run.
+    pub fn total_steps(&self) -> u64 {
+        match &self.content {
+            Content::FewBody(f) => f.sim.steps(),
+            Content::Gpu(g) => g.steps(),
+        }
+    }
+
+    /// |ΔE/E₀| since the start of the run (GPU: as of the latest readback).
+    pub fn energy_error(&self) -> Option<f64> {
+        match &self.content {
+            Content::FewBody(f) => Some(f.sim.drift().energy),
+            Content::Gpu(g) => g.energies().map(|(base, e)| e.energy_error(&base)),
+        }
+    }
+
+    pub fn body_count(&self) -> usize {
+        match &self.content {
+            Content::FewBody(f) => f.sim.system.len(),
+            Content::Gpu(g) => g.count(),
         }
     }
 
@@ -171,11 +216,14 @@ impl Scene {
 
     /// Restart the simulation from its initial conditions.
     pub fn reset(&mut self) {
-        if let Content::FewBody(f) = &mut self.content {
-            f.sim.reset();
-            f.restart_trails();
-            self.dirty = true;
+        match &mut self.content {
+            Content::FewBody(f) => {
+                f.sim.reset();
+                f.restart_trails();
+            }
+            Content::Gpu(g) => g.reset(),
         }
+        self.dirty = true;
     }
 
     /// Switch integrator and restart. `param` is dt, or η when adaptive;
@@ -192,10 +240,15 @@ impl Scene {
     /// Camera and sprite settings suited to this scene. Call once after loading.
     pub fn configure_view(&self, renderer: &mut Renderer) {
         match &self.content {
-            Content::Static { count, .. } => {
-                renderer.camera = OrbitCamera::default();
+            Content::Gpu(g) => {
+                renderer.camera = OrbitCamera {
+                    distance: g.preset.view_distance as f32,
+                    ..OrbitCamera::default()
+                };
                 renderer.point_size_px = 3.0;
-                renderer.brightness = render::auto_brightness(*count);
+                renderer.brightness = render::auto_brightness(g.count());
+                renderer.color_mode = g.preset.color_mode;
+                renderer.speed_scale = g.preset.speed_scale;
             }
             Content::FewBody(f) => {
                 // Presets orbit mostly in the xy plane: look at it nearly face-on.
@@ -212,7 +265,35 @@ impl Scene {
         }
     }
 
-    /// Advance the simulation by `dt` seconds of wall-clock time.
+    /// Advance by `dt` seconds of wall-clock time and draw a frame: CPU
+    /// physics first, then one GPU submission with this frame's GPU steps,
+    /// the scene and post-processing.
+    pub fn frame(&mut self, renderer: &mut Renderer, gpu: &mut Gpu, dt: f64) -> FrameStats {
+        let mut stats = self.update(dt);
+        self.sync(renderer, gpu);
+
+        let paused = self.paused;
+        match &mut self.content {
+            Content::Gpu(g) => {
+                let want = if paused { 0 } else { g.steps_per_frame };
+                let mut encoded = 0;
+                if renderer.frame(gpu, dt as f32, |encoder, timestamps| {
+                    encoded = g.encode(encoder, want, timestamps);
+                }) {
+                    g.after_submit();
+                }
+                stats.steps = encoded as usize;
+            }
+            Content::FewBody(_) => {
+                renderer.frame(gpu, dt as f32, |_, _| {});
+            }
+        }
+        self.last_frame = stats;
+        stats
+    }
+
+    /// Advance a few-body simulation by `dt` seconds of wall-clock time
+    /// without drawing (GPU scenes only advance in [`frame`](Self::frame)).
     pub fn update(&mut self, dt: f64) -> FrameStats {
         let stats = match &mut self.content {
             Content::FewBody(f) if !self.paused => f.advance(self.speed * dt),
@@ -222,19 +303,22 @@ impl Scene {
         stats
     }
 
-    /// Upload whatever changed to the GPU.
-    pub fn sync(&mut self, renderer: &mut Renderer, gpu: &Gpu) {
+    /// Upload whatever changed to the renderer.
+    fn sync(&mut self, renderer: &mut Renderer, gpu: &Gpu) {
         match &mut self.content {
-            Content::Static { count, seed } => {
+            Content::Gpu(g) => {
                 if self.dirty {
-                    let p = ic::plummer_sphere(*count, *seed);
-                    let points = PointVertex::from_particles(&p.pos, &p.vel, SPEED_SCALE);
-                    renderer.set_points(gpu, &points);
-                    renderer.brightness = render::auto_brightness(*count);
+                    renderer.set_points(gpu, &[]);
                     renderer.set_trails(gpu, &[], 0);
+                    g.detach();
+                    renderer.brightness = render::auto_brightness(g.count());
                 }
+                g.sync(renderer, gpu);
             }
             Content::FewBody(f) => {
+                if self.dirty {
+                    renderer.set_particle_source(gpu, None);
+                }
                 let n = f.sim.system.len();
                 let points: Vec<PointVertex> = f
                     .sim
@@ -272,6 +356,10 @@ mod tests {
         for info in catalog() {
             let scene = Scene::load(info.id, 1000, 1).expect(info.id);
             assert_eq!(scene.id(), info.id);
+            assert_eq!(scene.gpu_run().is_some(), info.gpu);
+            if info.gpu {
+                assert_eq!(scene.body_count(), 1000);
+            }
         }
         assert!(Scene::load("nope", 10, 1).is_none());
     }

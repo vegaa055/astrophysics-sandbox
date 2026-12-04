@@ -1,8 +1,12 @@
+use std::borrow::Cow;
+
 use bytemuck::{Pod, Zeroable};
 use glam::DVec3;
 use wgpu::util::DeviceExt;
 
-use crate::{Gpu, OrbitCamera, timer::GpuTimer};
+use crate::post::{HDR_FORMAT, Post, PostSettings};
+use crate::timer::{GpuTimer, Scope};
+use crate::{Gpu, OrbitCamera};
 
 /// One particle (or trail sample) as the GPU sees it: xyz position and a
 /// colour parameter in [0, 1] (warm → blue-white).
@@ -31,7 +35,25 @@ impl PointVertex {
     }
 }
 
-/// Shared by every shader; must match `struct Camera` in the WGSL files.
+/// How GPU-simulated particles are coloured.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorMode {
+    /// By the per-particle tag stored in `vel.w` (e.g. which galaxy).
+    #[default]
+    Tag = 0,
+    /// By speed, `speed_scale` mapping to the hottest colour.
+    Speed = 1,
+}
+
+/// Particles that live in a GPU simulation's storage buffers:
+/// `pos` holds (x, y, z, mass) and `vel` (vx, vy, vz, tag), as `vec4<f32>`.
+pub struct ParticleSource<'a> {
+    pub pos: &'a wgpu::Buffer,
+    pub vel: &'a wgpu::Buffer,
+    pub count: u32,
+}
+
+/// Shared by every scene shader; must match `struct Camera` in common.wgsl.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct CameraUniform {
@@ -41,7 +63,8 @@ struct CameraUniform {
     brightness: f32,
     trail_len: u32,
     trail_brightness: f32,
-    _pad: [f32; 2],
+    speed_scale: f32,
+    color_mode: u32,
 }
 
 /// A storage buffer of `PointVertex` and the bind group that exposes it.
@@ -106,21 +129,41 @@ impl PointBuffer {
     }
 }
 
-/// Draws a background gradient, orbit trails and instanced point sprites.
+const COMMON_WGSL: &str = include_str!("shaders/common.wgsl");
+
+/// A scene shader: common.wgsl (camera, palette, sprites) + `body`.
+fn scene_module(device: &wgpu::Device, label: &str, body: &str) -> wgpu::ShaderModule {
+    device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(label),
+        source: wgpu::ShaderSource::Wgsl(Cow::Owned(format!("{COMMON_WGSL}\n{body}"))),
+    })
+}
+
+/// Draws the scene (background, orbit trails, CPU point sprites and GPU
+/// particles) into an HDR target, then blooms and tone-maps it to the screen.
 pub struct Renderer {
     pub camera: OrbitCamera,
     pub point_size_px: f32,
     pub brightness: f32,
     pub trail_brightness: f32,
+    /// GPU particles: speed mapped to the hottest colour in `ColorMode::Speed`.
+    pub speed_scale: f32,
+    pub color_mode: ColorMode,
+    /// Exposure, bloom and tone mapping.
+    pub post: PostSettings,
     background: wgpu::RenderPipeline,
     points_pipeline: wgpu::RenderPipeline,
     trails_pipeline: wgpu::RenderPipeline,
+    particles_pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
+    particles_layout: wgpu::BindGroupLayout,
     camera_buf: wgpu::Buffer,
     points: PointBuffer,
     trails: PointBuffer,
     /// Samples per trail; trail data is `bodies × trail_len` vertices.
     trail_len: u32,
+    particles: Option<(wgpu::BindGroup, u32)>,
+    post_fx: Post,
     timer: Option<GpuTimer>,
 }
 
@@ -128,30 +171,33 @@ impl Renderer {
     pub fn new(gpu: &Gpu, points: &[PointVertex]) -> Self {
         let device = &gpu.device;
 
+        let uniform_entry = wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
+        let storage_entry = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Storage { read_only: true },
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        };
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("camera + storage layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
-            ],
+            label: Some("camera + points layout"),
+            entries: &[uniform_entry, storage_entry(1)],
+        });
+        let particles_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("camera + particles layout"),
+            entries: &[uniform_entry, storage_entry(1), storage_entry(2)],
         });
 
         let additive = wgpu::BlendComponent {
@@ -164,16 +210,16 @@ impl Renderer {
             alpha: additive,
         });
 
-        let bg_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("background layout"),
-            bind_group_layouts: &[],
-            immediate_size: 0,
-        });
-        let scene_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("scene layout"),
-            bind_group_layouts: &[Some(&layout)],
-            immediate_size: 0,
-        });
+        let pipeline_layout = |label, groups: &[Option<&wgpu::BindGroupLayout>]| {
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: groups,
+                immediate_size: 0,
+            })
+        };
+        let bg_layout = pipeline_layout("background layout", &[]);
+        let points_layout = pipeline_layout("points layout", &[Some(&layout)]);
+        let particles_pl = pipeline_layout("particles layout", &[Some(&particles_layout)]);
 
         let pipeline = |label: &str,
                         module: &wgpu::ShaderModule,
@@ -200,7 +246,7 @@ impl Renderer {
                     entry_point: Some("fs_main"),
                     compilation_options: Default::default(),
                     targets: &[Some(wgpu::ColorTargetState {
-                        format: gpu.view_format,
+                        format: HDR_FORMAT,
                         blend,
                         write_mask: wgpu::ColorWrites::ALL,
                     })],
@@ -211,15 +257,19 @@ impl Renderer {
         };
 
         let bg_module = device.create_shader_module(wgpu::include_wgsl!("shaders/background.wgsl"));
-        let pts_module = device.create_shader_module(wgpu::include_wgsl!("shaders/points.wgsl"));
-        let trail_module = device.create_shader_module(wgpu::include_wgsl!("shaders/trails.wgsl"));
+        let pts_module = scene_module(device, "points", include_str!("shaders/points.wgsl"));
+        let trail_module = scene_module(device, "trails", include_str!("shaders/trails.wgsl"));
+        let particle_module =
+            scene_module(device, "particles", include_str!("shaders/particles.wgsl"));
         let tri = wgpu::PrimitiveTopology::TriangleList;
         let background = pipeline("background", &bg_module, &bg_layout, tri, None);
-        let points_pipeline = pipeline("points", &pts_module, &scene_layout, tri, additive);
+        let points_pipeline = pipeline("points", &pts_module, &points_layout, tri, additive);
+        let particles_pipeline =
+            pipeline("particles", &particle_module, &particles_pl, tri, additive);
         let trails_pipeline = pipeline(
             "trails",
             &trail_module,
-            &scene_layout,
+            &points_layout,
             wgpu::PrimitiveTopology::LineList,
             additive,
         );
@@ -236,25 +286,32 @@ impl Renderer {
             point_size_px: 3.0,
             brightness: auto_brightness(points.len()),
             trail_brightness: 0.6,
+            speed_scale: 1.0,
+            color_mode: ColorMode::default(),
+            post: PostSettings::default(),
             background,
             points_pipeline,
             trails_pipeline,
+            particles_pipeline,
             points: PointBuffer::new(device, &layout, &camera_buf, points, "points"),
             trails: PointBuffer::new(device, &layout, &camera_buf, &[], "trails"),
             trail_len: 0,
+            particles: None,
             layout,
+            particles_layout,
             camera_buf,
+            post_fx: Post::new(device, gpu.view_format),
             timer: GpuTimer::new(device, &gpu.queue),
         }
     }
 
-    /// Replace the particle set and reset brightness for the new count.
+    /// Replace the CPU point set and reset brightness for the new count.
     pub fn set_points(&mut self, gpu: &Gpu, points: &[PointVertex]) {
         self.update_points(gpu, points);
         self.brightness = auto_brightness(points.len());
     }
 
-    /// Update particle positions (cheap when the count is unchanged).
+    /// Update CPU point positions (cheap when the count is unchanged).
     pub fn update_points(&mut self, gpu: &Gpu, points: &[PointVertex]) {
         self.points
             .update(gpu, &self.layout, &self.camera_buf, points, "points");
@@ -272,74 +329,138 @@ impl Renderer {
             .update(gpu, &self.layout, &self.camera_buf, data, "trails");
     }
 
-    pub fn point_count(&self) -> u32 {
-        self.points.count
+    /// Draw particles straight from a GPU simulation's buffers (no copies),
+    /// or stop drawing them with `None`.
+    pub fn set_particle_source(&mut self, gpu: &Gpu, source: Option<ParticleSource<'_>>) {
+        self.particles = source.filter(|s| s.count > 0).map(|s| {
+            let group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("particles"),
+                layout: &self.particles_layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.camera_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: s.pos.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: s.vel.as_entire_binding(),
+                    },
+                ],
+            });
+            (group, s.count)
+        });
     }
 
-    /// GPU time of the most recently measured frame, if timestamp queries are supported.
+    /// Points drawn this frame: CPU points plus GPU particles.
+    pub fn point_count(&self) -> u32 {
+        self.points.count + self.particles.as_ref().map_or(0, |p| p.1)
+    }
+
+    /// GPU time of the most recently measured frame's rendering (scene,
+    /// bloom, composite), when timestamp queries are supported.
     pub fn gpu_time_ms(&self) -> Option<f64> {
-        self.timer.as_ref().and_then(GpuTimer::last_ms)
+        self.timer.as_ref().and_then(|t| t.last_ms(Scope::Render))
+    }
+
+    /// GPU time of the compute work encoded by `frame`'s closure.
+    pub fn sim_time_ms(&self) -> Option<f64> {
+        self.timer.as_ref().and_then(|t| t.last_ms(Scope::Sim))
     }
 
     pub fn has_gpu_timer(&self) -> bool {
         self.timer.is_some()
     }
 
-    /// Advance the camera by `dt` seconds and draw one frame.
-    pub fn frame(&mut self, gpu: &mut Gpu, dt: f32) {
-        let frame = match gpu.surface.get_current_texture() {
-            wgpu::CurrentSurfaceTexture::Success(t) => t,
-            wgpu::CurrentSurfaceTexture::Suboptimal(t) => {
-                // Draw this frame, reconfigure for the next.
-                let (w, h) = (gpu.config.width, gpu.config.height);
-                self.draw(gpu, t, dt);
-                gpu.resize(w, h);
-                return;
-            }
+    /// Advance the camera by `dt` seconds and draw one frame. `compute` is
+    /// called first to encode GPU simulation work into the same submission;
+    /// it receives timestamp writes for the simulation scope. Returns false
+    /// (without calling `compute`) when no frame could be acquired.
+    pub fn frame(
+        &mut self,
+        gpu: &mut Gpu,
+        dt: f32,
+        compute: impl FnOnce(&mut wgpu::CommandEncoder, Option<wgpu::ComputePassTimestampWrites<'_>>),
+    ) -> bool {
+        let (frame, reconfigure) = match gpu.surface.get_current_texture() {
+            wgpu::CurrentSurfaceTexture::Success(t) => (t, false),
+            // Draw this frame, reconfigure for the next.
+            wgpu::CurrentSurfaceTexture::Suboptimal(t) => (t, true),
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 let (w, h) = (gpu.config.width, gpu.config.height);
                 gpu.resize(w, h);
-                return;
+                return false;
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                return false;
+            }
             wgpu::CurrentSurfaceTexture::Validation => {
                 log::error!("surface texture acquisition failed validation");
-                return;
+                return false;
             }
         };
-        self.draw(gpu, frame, dt);
+        self.draw(gpu, frame, dt, compute);
+        if reconfigure {
+            let (w, h) = (gpu.config.width, gpu.config.height);
+            gpu.resize(w, h);
+        }
+        true
     }
 
-    fn draw(&mut self, gpu: &Gpu, frame: wgpu::SurfaceTexture, dt: f32) {
+    fn draw(
+        &mut self,
+        gpu: &Gpu,
+        frame: wgpu::SurfaceTexture,
+        dt: f32,
+        compute: impl FnOnce(&mut wgpu::CommandEncoder, Option<wgpu::ComputePassTimestampWrites<'_>>),
+    ) {
         self.camera.update(dt);
-        let (w, h) = (gpu.config.width as f32, gpu.config.height as f32);
+        let (w, h) = (gpu.config.width, gpu.config.height);
         let uniform = CameraUniform {
-            view_proj: self.camera.view_proj(w / h).to_cols_array_2d(),
-            viewport: [w, h],
+            view_proj: self
+                .camera
+                .view_proj(w as f32 / h as f32)
+                .to_cols_array_2d(),
+            viewport: [w as f32, h as f32],
             point_size_px: self.point_size_px,
             brightness: self.brightness,
             trail_len: self.trail_len,
             trail_brightness: self.trail_brightness,
-            _pad: [0.0; 2],
+            speed_scale: self.speed_scale.max(1e-6),
+            color_mode: self.color_mode as u32,
         };
         gpu.queue
             .write_buffer(&self.camera_buf, 0, bytemuck::bytes_of(&uniform));
 
-        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
-            format: Some(gpu.view_format),
-            ..Default::default()
-        });
         let mut encoder = gpu
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("frame"),
             });
+        if let Some(t) = &mut self.timer {
+            t.begin_frame();
+        }
+
+        compute(
+            &mut encoder,
+            self.timer
+                .as_mut()
+                .and_then(|t| t.compute_writes(Scope::Sim)),
+        );
+
+        let hdr = self.post_fx.hdr_view(&gpu.device, (w, h)).clone();
         {
-            let timestamp_writes = self.timer.as_mut().and_then(GpuTimer::begin_frame);
+            let timestamp_writes = self
+                .timer
+                .as_mut()
+                .and_then(|t| t.render_writes(Scope::Render, true, false));
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("main pass"),
+                label: Some("scene"),
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &view,
+                    view: &hdr,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -363,11 +484,31 @@ impl Renderer {
                 pass.draw(0..vertices, 0..1);
             }
 
-            pass.set_pipeline(&self.points_pipeline);
-            pass.set_bind_group(0, &self.points.bind_group, &[]);
-            pass.draw(0..6, 0..self.points.count);
+            if self.points.count > 0 {
+                pass.set_pipeline(&self.points_pipeline);
+                pass.set_bind_group(0, &self.points.bind_group, &[]);
+                pass.draw(0..6, 0..self.points.count);
+            }
+
+            if let Some((group, count)) = &self.particles {
+                pass.set_pipeline(&self.particles_pipeline);
+                pass.set_bind_group(0, group, &[]);
+                pass.draw(0..6, 0..*count);
+            }
         }
-        if let Some(t) = &self.timer {
+
+        let view = frame.texture.create_view(&wgpu::TextureViewDescriptor {
+            format: Some(gpu.view_format),
+            ..Default::default()
+        });
+        let end = self
+            .timer
+            .as_mut()
+            .and_then(|t| t.render_writes(Scope::Render, false, true));
+        self.post_fx
+            .encode(&gpu.queue, &mut encoder, &view, self.post, end);
+
+        if let Some(t) = &mut self.timer {
             t.resolve(&mut encoder);
         }
         gpu.queue.submit([encoder.finish()]);

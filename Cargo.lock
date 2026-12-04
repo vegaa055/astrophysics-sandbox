@@ -1654,6 +1654,7 @@ version = "0.1.0"
 dependencies = [
  "render",
  "sim-core",
+ "sim-gpu",
 ]
 
 [[package]]
@@ -1728,6 +1729,16 @@ name = "sim-core"
 version = "0.1.0"
 dependencies = [
  "glam",
+]
+
+[[package]]
+name = "sim-gpu"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "pollster",
+ "sim-core",
+ "wgpu",
 ]
 
 [[package]]

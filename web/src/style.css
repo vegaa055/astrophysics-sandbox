@@ -46,8 +46,15 @@ body {
 }
 
 #panel[hidden],
-#panel section[hidden] {
+#panel section[hidden],
+#panel [data-few][hidden],
+#panel [data-gpu][hidden] {
   display: none;
+}
+
+.look {
+  padding-top: 6px;
+  border-top: 1px solid rgb(255 255 255 / 0.06);
 }
 
 .title {
@@ -84,7 +91,7 @@ body {
 }
 
 .row > span {
-  flex: 0 0 76px;
+  flex: 0 0 84px;
   color: var(--text-secondary);
 }
 

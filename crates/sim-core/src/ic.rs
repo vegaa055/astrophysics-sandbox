@@ -54,6 +54,39 @@ pub fn plummer_sphere(n: usize, seed: u64) -> Particles {
     p
 }
 
+/// Sample `n` equal-mass particles uniformly inside a sphere of `radius`
+/// (total mass 1, G = 1), with isotropic Gaussian velocities scaled so the
+/// virial ratio 2K/|W| equals `virial_ratio` (0 = cold, 1 = equilibrium for
+/// the potential energy W = -3/(5R) of a uniform sphere). With a small
+/// ratio this is the classic cold collapse: free-fall time
+/// t_ff = (π/2)·sqrt(R³/2). Shifted into its center-of-mass frame.
+pub fn uniform_sphere(n: usize, seed: u64, radius: f64, virial_ratio: f64) -> Particles {
+    let m = 1.0 / n as f64;
+    let mut rng = Rng::new(seed);
+    // 2K = q|W| with K = (3/2)σ² (unit mass) and |W| = 3/(5R).
+    let sigma = (virial_ratio.max(0.0) / (5.0 * radius)).sqrt();
+    let mut gauss = || {
+        // Box–Muller; one of the pair is enough here.
+        let u = rng.uniform().max(f64::MIN_POSITIVE);
+        let v = rng.uniform();
+        (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()
+    };
+    let mut p = Particles {
+        pos: Vec::with_capacity(n),
+        vel: Vec::with_capacity(n),
+        mass: vec![m; n],
+    };
+    let mut rng_pos = Rng::new(seed ^ 0x9e37_79b9_7f4a_7c15);
+    for _ in 0..n {
+        let r = radius * rng_pos.uniform().cbrt();
+        p.pos.push(r * rng_pos.unit_vector());
+        p.vel
+            .push(sigma * crate::DVec3::new(gauss(), gauss(), gauss()));
+    }
+    p.to_com_frame();
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,5 +120,19 @@ mod tests {
         // Total energy should be near the Hénon-units value of -1/4.
         let e = k + w;
         assert!((e + 0.25).abs() < 0.03, "E = {e}");
+    }
+
+    #[test]
+    fn uniform_sphere_has_the_requested_virial_ratio() {
+        let p = uniform_sphere(4096, 5, 1.0, 0.5);
+        assert!((p.total_mass() - 1.0).abs() < 1e-12);
+        assert!(p.pos.iter().all(|x| x.length() <= 1.05));
+        let k = p.kinetic_energy();
+        let w = crate::System::new(p.clone()).potential_energy();
+        let q = 2.0 * k / w.abs();
+        assert!((q - 0.5).abs() < 0.05, "virial ratio 2K/|W| = {q}");
+        assert!((w + 0.6).abs() < 0.03, "W = {w}");
+        let cold = uniform_sphere(64, 5, 1.0, 0.0);
+        assert!(cold.kinetic_energy() < 1e-20);
     }
 }
