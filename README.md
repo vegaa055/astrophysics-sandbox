@@ -64,6 +64,56 @@ docs/         ARCHITECTURE.md (how it fits together), PHYSICS.md (physics notes,
 - Node.js 20+ (developed on 24)
 - A WebGPU browser: Chrome/Edge 113+, Firefox 141+ on Windows, or Safari 26+
 
+Rust targets belong to one toolchain and `cargo install`ed tools to one
+machine, so run both commands above after cloning onto a new computer.
+
+### Troubleshooting
+
+**``can't find crate for `core` ``** — the active toolchain lacks the wasm
+target. `rustup show` names the active toolchain; add the target to it:
+
+```powershell
+rustup target add wasm32-unknown-unknown
+```
+
+**``linking with `x86_64-w64-mingw32-gcc` failed``**, for example with
+`ld returned 57 exit status` (Windows, `-gnu` toolchain) — Rust is using a
+MinGW installation from `PATH`, such as MSYS2's, whose linker does not run.
+Point Cargo at the linker that ships with the toolchain, in the PowerShell
+window you build from:
+
+```powershell
+$env:CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER = "$(rustc --print sysroot)\lib\rustlib\x86_64-pc-windows-gnu\bin\self-contained\x86_64-w64-mingw32-gcc.exe"
+```
+
+To make it permanent, put the same path in `~/.cargo/config.toml` as `linker`
+under `[target.x86_64-pc-windows-gnu]`. Leave MSYS2 on `PATH`: the native build
+still needs its `dlltool`.
+
+One known cause is a stray `zlib1.dll` in `C:\Windows\System32`, which Windows
+loads instead of MSYS2's own. This prints `-1073741511` (a missing DLL entry
+point) when that happens:
+
+```powershell
+& C:\msys64\ucrt64\x86_64-w64-mingw32\bin\ld.exe --version; $LASTEXITCODE
+```
+
+The same fault stops MSYS2's `gcc` from compiling C, which
+`cargo install wasm-bindgen-cli` needs. Set this as well before installing:
+
+```powershell
+$env:CFLAGS = "-BC:/msys64/ucrt64/bin/"
+```
+
+The other option is the MSVC toolchain
+(`rustup default stable-x86_64-pc-windows-msvc`), which needs Visual Studio or
+its Build Tools with the "Desktop development with C++" workload, including a
+Windows SDK. Add the wasm target again after switching.
+
+**`wasm-bindgen` is not recognized** (or `spawnSync wasm-bindgen ENOENT`) —
+install `wasm-bindgen-cli` as above. A schema version mismatch error means the
+installed version differs from the one in `crates/web/Cargo.toml`.
+
 ## Run in the browser
 
 ```powershell
