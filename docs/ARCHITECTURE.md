@@ -159,8 +159,10 @@ browsers throttle hidden pages.
   publishes `web/dist` to GitHub Pages when run from the Actions tab.
   `web/dist` is plain static files, so any static host works.
 - `vercel.json` and `scripts/vercel-build.sh` build the same site on Vercel,
-  installing Rust and `wasm-bindgen` first, since Vercel's build image has
-  only Node. Keep `WASM_BINDGEN_VERSION` in the script in step with
+  adding the wasm32 target to the image's Rust (or installing Rust if
+  missing) and fetching `wasm-bindgen` into `target/tools/bin`, which it
+  puts on PATH. The live site is
+  <https://astrophysics-sandbox-z8ag.vercel.app/>. Keep `WASM_BINDGEN_VERSION` in the script in step with
   `Cargo.lock`, as in the two workflows.
 
 ## Testing
