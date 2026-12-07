@@ -27,14 +27,20 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 rustup target add wasm32-unknown-unknown
 
+# wasm-bindgen goes in a folder of our own that is always on PATH: the
+# build image may already have Rust installed somewhere other than
+# ~/.cargo (Vercel's does), and then nothing puts ~/.cargo/bin on PATH.
+tools="$root/target/tools/bin"
+mkdir -p "$tools"
+export PATH="$tools:$PATH"
 if [ "$(wasm-bindgen --version 2>/dev/null || true)" != "wasm-bindgen $WASM_BINDGEN_VERSION" ]; then
   echo "Installing wasm-bindgen $WASM_BINDGEN_VERSION"
   name="wasm-bindgen-$WASM_BINDGEN_VERSION-x86_64-unknown-linux-musl"
-  mkdir -p "$HOME/.cargo/bin"
   curl --proto '=https' --tlsv1.2 -sSfL \
     "https://github.com/wasm-bindgen/wasm-bindgen/releases/download/$WASM_BINDGEN_VERSION/$name.tar.gz" |
-    tar -xz -C "$HOME/.cargo/bin" --strip-components=1 "$name/wasm-bindgen"
+    tar -xz -C "$tools" --strip-components=1 "$name/wasm-bindgen"
 fi
+echo "Using $(wasm-bindgen --version) at $(command -v wasm-bindgen)"
 
 cd "$root/web"
 npm run build
