@@ -200,6 +200,18 @@ For GitHub Pages: in the repository's Settings → Pages, set the source to
 repository's base path and publishes the site. It runs only when started by
 hand; the file says how to publish on every push instead.
 
+For Vercel: import the repository in the Vercel dashboard and keep the
+root directory at the repository root; `vercel.json` sets everything else.
+Vercel's build machines have Node but no Rust, so the build command
+(`scripts/vercel-build.sh`) first installs a minimal Rust toolchain with the
+wasm32 target and the prebuilt `wasm-bindgen` 0.2.130 from its GitHub
+release, then runs `npm run build`. Expect a few minutes per build, mostly
+compiling the wasm. Vercel deploys every push, with a preview URL for each
+branch and pull request; `vercel deploy` from the repository root works too
+(`.vercelignore` keeps `target/` and `node_modules/` out of the upload). The
+site is served at `/`, and hashed files under `/assets/` are cached for a
+year.
+
 ## Run natively
 
 ```powershell

@@ -1,0 +1,7 @@
+# Not uploaded by `vercel deploy`: build outputs and installed packages,
+# which the build recreates (target/ alone can be gigabytes).
+target/
+web/node_modules/
+web/dist/
+web/src/wasm/
+.claude/
